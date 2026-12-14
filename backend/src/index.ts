@@ -1,12 +1,12 @@
 export interface Env {
-  SUPABASE_URL: string;
-  SUPABASE_ANON_KEY: string;
+  SUPABASE_URL?: string;
+  SUPABASE_ANON_KEY?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
   SUPABASE_SERVICE_ROLE_?: string;
-  S3_ENDPOINT: string;
-  S3_BUCKET: string;
-  S3_ACCESS_KEY_ID: string;
-  S3_SECRET_ACCESS_KEY: string;
+  S3_ENDPOINT?: string;
+  S3_BUCKET?: string;
+  S3_ACCESS_KEY_ID?: string;
+  S3_SECRET_ACCESS_KEY?: string;
   S3_REGION?: string;
   ALLOWED_ORIGIN?: string;
 }
@@ -21,17 +21,25 @@ interface ProfileRow {
   max_jobs_per_month: number;
 }
 
-const MAX_VIDEO_BYTES = 524_288_000; // 500 MB mỗi file
+const MAX_VIDEO_BYTES = 524_288_000;
 
 const DOUYIN_URL_REGEX =
   /https?:\/\/(?:v\.douyin\.com\/[A-Za-z0-9_-]+\/?|(?:www\.|m\.)?(?:douyin\.com|iesdouyin\.com)\/[^\s"'<>]+)\/?/i;
 
+function cleanStr(val: unknown): string {
+  return typeof val === 'string' ? val.trim() : '';
+}
+
+function getSupabaseUrl(env: Env): string {
+  return cleanStr(env.SUPABASE_URL).replace(/\/+$/, '');
+}
+
 function getServiceRoleKey(env: Env): string {
-  return (env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SERVICE_ROLE_ || '').trim();
+  return cleanStr(env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SERVICE_ROLE_);
 }
 
 function corsHeaders(env: Env, origin: string | null): Record<string, string> {
-  const allowed = env.ALLOWED_ORIGIN?.trim() || '*';
+  const allowed = cleanStr(env.ALLOWED_ORIGIN) || '*';
   const allowOrigin = allowed === '*' ? '*' : origin === allowed ? origin : allowed;
   return {
     'Access-Control-Allow-Origin': allowOrigin,
@@ -72,12 +80,22 @@ async function verifyUserAndProfile(
   request: Request,
   env: Env
 ): Promise<{ userId: string; profile: ProfileRow | null } | null> {
+  const supaBase = getSupabaseUrl(env);
+  const anonKey = cleanStr(env.SUPABASE_ANON_KEY);
+  if (!supaBase || !anonKey) {
+    throw new Error(
+      `Worker đang thiếu biến môi trường Supabase. Các biến hiện có trên Worker: [${Object.keys(
+        env as Record<string, unknown>
+      ).join(', ')}]`
+    );
+  }
+
   const authHeader = request.headers.get('Authorization') || '';
   if (!authHeader.startsWith('Bearer ')) return null;
 
-  const userRes = await fetch(`${env.SUPABASE_URL.replace(/\/+$/, '')}/auth/v1/user`, {
+  const userRes = await fetch(`${supaBase}/auth/v1/user`, {
     headers: {
-      apikey: env.SUPABASE_ANON_KEY,
+      apikey: anonKey,
       Authorization: authHeader,
     },
   });
@@ -92,9 +110,7 @@ async function verifyUserAndProfile(
   }
 
   const profRes = await fetch(
-    `${env.SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/profiles?id=eq.${encodeURIComponent(
-      userData.id
-    )}&select=*`,
+    `${supaBase}/rest/v1/profiles?id=eq.${encodeURIComponent(userData.id)}&select=*`,
     { headers: supabaseAdminHeaders(env) }
   );
   if (!profRes.ok) {
@@ -127,8 +143,8 @@ async function resolveDouyinMetadata(rawInput: string): Promise<{
   title?: string;
   note: string;
 }> {
-  const match = rawInput.trim().match(DOUYIN_URL_REGEX);
-  if (!match) {
+  const match = cleanStr(rawInput).match(DOUYIN_URL_REGEX);
+  if (!match?.[0]) {
     throw new Error('Link Douyin không hợp lệ. Hãy dán link v.douyin.com hoặc douyin.com.');
   }
 
@@ -137,7 +153,6 @@ async function resolveDouyinMetadata(rawInput: string): Promise<{
   let videoId = extractVideoIdFromUrl(cleanUrl);
   let title: string | undefined;
 
-  // Nếu là link rút gọn v.douyin.com -> lần theo redirect để lấy ID video gốc
   if (!videoId && /^https?:\/\/v\.douyin\.com\//i.test(cleanUrl)) {
     try {
       const redirectRes = await fetch(cleanUrl, {
@@ -159,13 +174,12 @@ async function resolveDouyinMetadata(rawInput: string): Promise<{
         }
       }
     } catch {
-      // Bỏ qua nếu mạng chặn redirect, giữ nguyên cleanUrl
+      // ignore redirect failure
     }
   } else if (videoId) {
     canonicalUrl = `https://www.douyin.com/video/${videoId}`;
   }
 
-  // Thử lấy tiêu đề công khai nếu Douyin cho phép truy cập từ edge
   if (videoId) {
     try {
       const shareRes = await fetch(`https://www.iesdouyin.com/share/video/${videoId}/`, {
@@ -184,7 +198,7 @@ async function resolveDouyinMetadata(rawInput: string): Promise<{
         }
       }
     } catch {
-      // Douyin thường chặn scrape từ datacenter IP — không coi là lỗi
+      // ignore scrape block
     }
   }
 
@@ -226,8 +240,11 @@ async function hmacSha256(key: ArrayBuffer | Uint8Array, message: string): Promi
 }
 
 function detectS3Region(env: Env): string {
-  if (env.S3_REGION?.trim()) return env.S3_REGION.trim();
-  const host = env.S3_ENDPOINT.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  const custom = cleanStr(env.S3_REGION);
+  if (custom) return custom;
+  const host = cleanStr(env.S3_ENDPOINT)
+    .replace(/^https?:\/\//, '')
+    .replace(/\/.*$/, '');
   const match = host.match(/^s3\.([a-z0-9-]+)\.backblazeb2\.com$/i);
   return match ? match[1] : 'auto';
 }
@@ -239,9 +256,17 @@ async function createPresignedS3Url(params: {
   expiresSeconds: number;
 }): Promise<string> {
   const { method, env, objectKey, expiresSeconds } = params;
-  const host = env.S3_ENDPOINT.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  const host = cleanStr(env.S3_ENDPOINT)
+    .replace(/^https?:\/\//, '')
+    .replace(/\/.*$/, '');
   const region = detectS3Region(env);
-  const bucket = env.S3_BUCKET.trim();
+  const bucket = cleanStr(env.S3_BUCKET);
+  const accessKeyId = cleanStr(env.S3_ACCESS_KEY_ID);
+  const secretAccessKey = cleanStr(env.S3_SECRET_ACCESS_KEY);
+
+  if (!host || !bucket || !accessKeyId || !secretAccessKey) {
+    throw new Error('Worker đang thiếu cấu hình Backblaze B2 (S3_ENDPOINT / S3_BUCKET / Key).');
+  }
 
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -261,7 +286,7 @@ async function createPresignedS3Url(params: {
   const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
   const queryParams: [string, string][] = [
     ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
-    ['X-Amz-Credential', `${env.S3_ACCESS_KEY_ID}/${credentialScope}`],
+    ['X-Amz-Credential', `${accessKeyId}/${credentialScope}`],
     ['X-Amz-Date', amzDate],
     ['X-Amz-Expires', String(expiresSeconds)],
     ['X-Amz-SignedHeaders', 'host'],
@@ -289,7 +314,7 @@ async function createPresignedS3Url(params: {
   ].join('\n');
 
   const kDate = await hmacSha256(
-    new TextEncoder().encode(`AWS4${env.S3_SECRET_ACCESS_KEY}`),
+    new TextEncoder().encode(`AWS4${secretAccessKey}`),
     dateStamp
   );
   const kRegion = await hmacSha256(kDate, region);
@@ -311,7 +336,25 @@ export default {
       const url = new URL(request.url);
 
       if (request.method === 'GET' && url.pathname === '/api/health') {
-        return jsonResponse({ ok: true, service: 'ai-movie-translator-api' }, 200, env, origin);
+        return jsonResponse(
+          {
+            ok: true,
+            service: 'ai-movie-translator-api',
+            hasUrl: Boolean(getSupabaseUrl(env)),
+            hasAnon: Boolean(cleanStr(env.SUPABASE_ANON_KEY)),
+            hasService: Boolean(getServiceRoleKey(env)),
+            hasS3: Boolean(
+              cleanStr(env.S3_ENDPOINT) &&
+                cleanStr(env.S3_BUCKET) &&
+                cleanStr(env.S3_ACCESS_KEY_ID) &&
+                cleanStr(env.S3_SECRET_ACCESS_KEY)
+            ),
+            envKeys: Object.keys(env as Record<string, unknown>),
+          },
+          200,
+          env,
+          origin
+        );
       }
 
       const auth = await verifyUserAndProfile(request, env);
@@ -319,7 +362,7 @@ export default {
         return jsonResponse({ error: 'Bạn cần đăng nhập hợp lệ.' }, 401, env, origin);
       }
 
-      const supaBase = env.SUPABASE_URL.replace(/\/+$/, '');
+      const supaBase = getSupabaseUrl(env);
 
       // 0A. Kiểm tra và phân giải link Douyin
       if (request.method === 'POST' && url.pathname === '/api/douyin/inspect') {
@@ -337,7 +380,7 @@ export default {
           return jsonResponse(
             {
               error:
-                'Tài khoản chưa có hồ sơ trong bảng profiles trên Supabase. Hãy chạy câu lệnh SQL tạo profiles trước.',
+                'Không đọc được hồ sơ profiles từ Worker. Hãy kiểm tra biến SUPABASE_SERVICE_ROLE_KEY.',
             },
             400,
             env,
@@ -394,7 +437,6 @@ export default {
           body: JSON.stringify(jobPayload),
         });
 
-        // Fallback nếu bảng episode_jobs chưa chạy ALTER TABLE thêm source_type / source_url
         if (!insertRes.ok) {
           delete jobPayload.source_type;
           delete jobPayload.source_url;
@@ -437,7 +479,7 @@ export default {
         return jsonResponse(
           {
             error:
-              'Không tìm thấy hồ sơ người dùng (hoặc thiếu SUPABASE_SERVICE_ROLE_KEY trên Worker).',
+              'Không tìm thấy hồ sơ người dùng (hãy kiểm tra biến SUPABASE_SERVICE_ROLE_KEY trên Worker).',
           },
           401,
           env,
@@ -451,7 +493,19 @@ export default {
           return jsonResponse({ error: 'Chỉ Admin mới có quyền này.' }, 403, env, origin);
         }
 
-        const basicAuth = btoa(`${env.S3_ACCESS_KEY_ID}:${env.S3_SECRET_ACCESS_KEY}`);
+        const keyId = cleanStr(env.S3_ACCESS_KEY_ID);
+        const appKey = cleanStr(env.S3_SECRET_ACCESS_KEY);
+        const bucketName = cleanStr(env.S3_BUCKET);
+        if (!keyId || !appKey || !bucketName) {
+          return jsonResponse(
+            { error: 'Worker thiếu biến Backblaze B2 (S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY / S3_BUCKET).' },
+            400,
+            env,
+            origin
+          );
+        }
+
+        const basicAuth = btoa(`${keyId}:${appKey}`);
         const b2AuthRes = await fetch(
           'https://api.backblazeb2.com/b2api/v2/b2_authorize_account',
           { headers: { Authorization: `Basic ${basicAuth}` } }
@@ -479,16 +533,16 @@ export default {
           },
           body: JSON.stringify({
             accountId: b2Auth.accountId,
-            bucketName: env.S3_BUCKET.trim(),
+            bucketName,
           }),
         });
         const listData = (await listRes.json()) as {
           buckets?: Array<{ bucketId: string; bucketName: string }>;
         };
-        const bucket = listData.buckets?.find((b) => b.bucketName === env.S3_BUCKET.trim());
+        const bucket = listData.buckets?.find((b) => b.bucketName === bucketName);
         if (!bucket) {
           return jsonResponse(
-            { error: `Không tìm thấy bucket "${env.S3_BUCKET}" trên Backblaze.` },
+            { error: `Không tìm thấy bucket "${bucketName}" trên Backblaze.` },
             404,
             env,
             origin
@@ -507,7 +561,7 @@ export default {
             corsRules: [
               {
                 corsRuleName: 'allowBrowserS3Uploads',
-                allowedOrigins: [env.ALLOWED_ORIGIN?.trim() || '*'],
+                allowedOrigins: [cleanStr(env.ALLOWED_ORIGIN) || '*'],
                 allowedOperations: ['s3_put', 's3_get', 's3_head'],
                 allowedHeaders: ['*'],
                 exposeHeaders: ['ETag'],
@@ -579,7 +633,9 @@ export default {
           );
         }
 
-        const safeFile = body.fileName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-80);
+        const safeFile = cleanStr(body.fileName || 'video.mp4')
+          .replace(/[^a-zA-Z0-9._-]/g, '_')
+          .slice(-80);
         const storageKey = `videos/${auth.userId}/${Date.now()}_${safeFile}`;
 
         const insertRes = await fetch(`${supaBase}/rest/v1/episode_jobs`, {
