@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   Download,
+  Link2,
   RefreshCw,
   Search,
   Subtitles,
@@ -132,8 +133,16 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                       <div className="font-medium text-slate-100">
                         {job.episodeTitle}
                       </div>
-                      <div className="text-xs text-slate-400 mt-0.5">
-                        {project?.title} · Cập nhật {job.updatedAt}
+                      <div className="text-xs text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span>
+                          {project?.title} · Cập nhật {job.updatedAt}
+                        </span>
+                        {job.sourceType === 'douyin_url' && job.sourceUrl && (
+                          <span className="inline-flex items-center gap-1 text-blue-300">
+                            <Link2 className="h-3 w-3" />
+                            <span className="truncate max-w-[220px]">{job.sourceUrl}</span>
+                          </span>
+                        )}
                       </div>
                       {job.errorMessage && (
                         <div className="text-xs text-rose-300 mt-1">
@@ -142,8 +151,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                       )}
                     </td>
                     <td className="py-4 px-4 font-mono text-xs text-slate-300 whitespace-nowrap">
-                      {job.fileFormat} · {formatDuration(job.durationSec)} ·{' '}
-                      {formatBytes(job.fileSizeBytes)}
+                      {job.sourceType === 'douyin_url' ? 'Douyin' : job.fileFormat} ·{' '}
+                      {formatDuration(job.durationSec)}
+                      {job.fileSizeBytes > 0 ? ` · ${formatBytes(job.fileSizeBytes)}` : ''}
                     </td>
                     <td className="py-4 px-4 text-xs text-slate-300 whitespace-nowrap">
                       {job.outputMode === 'both'

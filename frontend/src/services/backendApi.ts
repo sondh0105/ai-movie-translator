@@ -155,3 +155,79 @@ export async function getProtectedDownloadUrl(
   }
   return data.downloadUrl;
 }
+
+export interface DouyinInspectResult {
+  cleanUrl: string;
+  canonicalUrl: string;
+  videoId: string | null;
+  title?: string;
+  author?: string;
+  durationSec?: number;
+  directPlayUrl?: string;
+  coverUrl?: string;
+  note?: string;
+}
+
+export async function inspectDouyinLink(
+  douyinUrl: string
+): Promise<DouyinInspectResult> {
+  const token = await getAccessToken();
+  const res = await fetch(`${API_BASE_URL}/api/douyin/inspect`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ douyinUrl }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(
+      data.error || 'Không kiểm tra được link Douyin từ máy chủ.'
+    );
+  }
+  return data as DouyinInspectResult;
+}
+
+export interface ImportDouyinInput {
+  projectId: string;
+  episodeTitle: string;
+  douyinUrl: string;
+  durationSec?: number;
+  exportAspect: ExportAspect;
+  verticalFillMode: 'crop' | 'blur';
+  exportQuality: '720p' | '1080p';
+  outputMode: OutputMode;
+  subtitleStyle: SubtitleStyleConfig;
+  voiceoverConfig: VoiceoverMixConfig;
+}
+
+export async function importDouyinLink(
+  payload: ImportDouyinInput
+): Promise<{
+  jobId: string;
+  canonicalUrl: string;
+  videoId: string | null;
+  fileName: string;
+  downloadedToStorage: boolean;
+  note?: string;
+}> {
+  const token = await getAccessToken();
+  const res = await fetch(`${API_BASE_URL}/api/import/douyin`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    const err = new Error(
+      data.error || 'Không tạo được tác vụ từ link Douyin.'
+    ) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}

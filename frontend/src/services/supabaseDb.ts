@@ -12,6 +12,7 @@ import {
   JobStatus,
   OutputMode,
   Project,
+  SourceType,
   SpeakerRole,
   SubtitleCue,
   SubtitleStyleConfig,
@@ -83,6 +84,8 @@ interface DbJobRow {
   error_message: string | null;
   subtitle_style: Partial<SubtitleStyleConfig> | null;
   voiceover_config: Partial<VoiceoverMixConfig> | null;
+  source_type?: SourceType | null;
+  source_url?: string | null;
   created_at: string;
   updated_at: string;
   subtitle_cues?: DbCueRow[];
@@ -208,6 +211,8 @@ export async function fetchUserWorkspace(userId: string): Promise<{
         j.source_aspect === '16:9'
           ? '/src/assets/images/wuxia_series_poster_1797249165173.jpg'
           : '/src/assets/images/drama_vertical_preview_1797249166059.jpg',
+      sourceType: j.source_type ?? 'upload',
+      sourceUrl: j.source_url ?? undefined,
       subtitleStyle: { ...defaultStyle, ...(j.subtitle_style ?? {}) },
       voiceoverConfig: {
         ...DEFAULT_VOICEOVER_CONFIG,
@@ -306,28 +311,47 @@ export async function dbDeleteGlossaryTerm(termId: string): Promise<void> {
 
 export async function dbCreateJobWithCues(job: EpisodeJob): Promise<string | null> {
   if (!supabase) return null;
-  const { data, error } = await supabase
+  const insertRow: Record<string, unknown> = {
+    project_id: job.projectId,
+    owner_id: job.ownerId,
+    episode_title: job.episodeTitle,
+    file_name: job.fileName,
+    file_format: job.fileFormat,
+    file_size_bytes: job.fileSizeBytes,
+    duration_sec: job.durationSec,
+    source_aspect: job.sourceAspect,
+    export_aspect: job.exportAspect,
+    vertical_fill_mode: job.verticalFillMode,
+    export_quality: job.exportQuality,
+    output_mode: job.outputMode,
+    status: job.status,
+    progress_percent: job.progressPercent,
+    subtitle_style: job.subtitleStyle,
+    voiceover_config: job.voiceoverConfig,
+  };
+
+  if (job.sourceType === 'douyin_url' && job.sourceUrl) {
+    insertRow.source_type = 'douyin_url';
+    insertRow.source_url = job.sourceUrl;
+  }
+
+  let { data, error } = await supabase
     .from('episode_jobs')
-    .insert({
-      project_id: job.projectId,
-      owner_id: job.ownerId,
-      episode_title: job.episodeTitle,
-      file_name: job.fileName,
-      file_format: job.fileFormat,
-      file_size_bytes: job.fileSizeBytes,
-      duration_sec: job.durationSec,
-      source_aspect: job.sourceAspect,
-      export_aspect: job.exportAspect,
-      vertical_fill_mode: job.verticalFillMode,
-      export_quality: job.exportQuality,
-      output_mode: job.outputMode,
-      status: job.status,
-      progress_percent: job.progressPercent,
-      subtitle_style: job.subtitleStyle,
-      voiceover_config: job.voiceoverConfig,
-    })
+    .insert(insertRow)
     .select('id')
     .single();
+
+  if (error && insertRow.source_url) {
+    delete insertRow.source_type;
+    delete insertRow.source_url;
+    const retry = await supabase
+      .from('episode_jobs')
+      .insert(insertRow)
+      .select('id')
+      .single();
+    data = retry.data;
+    error = retry.error;
+  }
 
   if (error || !data) return null;
   const createdId = data.id as string;

@@ -25,6 +25,7 @@ export type OutputMode = 'vietsub' | 'voiceover' | 'both';
 export type SpeakerRole = 'male' | 'female' | 'narrator';
 export type SubtitlePresetId = 'tv_drama' | 'historical' | 'tiktok' | 'cinema';
 export type UserRole = 'user' | 'admin';
+export type SourceType = 'upload' | 'douyin_url';
 
 export interface DemoUser {
   id: string;
@@ -101,6 +102,8 @@ export interface EpisodeJob {
   updatedAt: string;
   previewImageUrl: string;
   localVideoUrl?: string;
+  sourceType?: SourceType;
+  sourceUrl?: string;
   cues: SubtitleCue[];
   subtitleStyle: SubtitleStyleConfig;
   voiceoverConfig: VoiceoverMixConfig;

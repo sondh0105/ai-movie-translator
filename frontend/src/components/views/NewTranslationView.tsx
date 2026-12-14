@@ -3,7 +3,9 @@ import {
   CheckCircle2,
   FileVideo,
   Info,
+  Link2,
   Play,
+  Search,
   UploadCloud,
 } from 'lucide-react';
 import {
@@ -16,12 +18,16 @@ import {
 } from '../../data/demoData';
 import { isSupabaseConfigured } from '../../lib/supabase';
 import {
+  DouyinInspectResult,
+  importDouyinLink,
+  inspectDouyinLink,
   isBackendConfigured,
   markUploadComplete,
   requestPresignedUpload,
   uploadFileDirectToStorage,
 } from '../../services/backendApi';
-import { dbCreateProject } from '../../services/supabaseDb';
+import { parseDouyinInput } from '../../services/douyinParser';
+import { dbCreateJobWithCues, dbCreateProject } from '../../services/supabaseDb';
 import {
   EpisodeJob,
   ExportAspect,
@@ -47,12 +53,21 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const [sourceMode, setSourceMode] = useState<'upload' | 'douyin'>('upload');
+
+  // Upload state
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [videoObjectUrl, setVideoObjectUrl] = useState<string | null>(null);
   const [detectedDuration, setDetectedDuration] = useState<number>(0);
   const [detectedWidth, setDetectedWidth] = useState<number>(0);
   const [detectedHeight, setDetectedHeight] = useState<number>(0);
   const [detectedAspect, setDetectedAspect] = useState<FilmFormat>('9:16');
+
+  // Douyin link state
+  const [douyinInput, setDouyinInput] = useState('');
+  const [inspectingDouyin, setInspectingDouyin] = useState(false);
+  const [douyinInfo, setDouyinInfo] = useState<DouyinInspectResult | null>(null);
+  const [douyinNotice, setDouyinNotice] = useState<string | null>(null);
 
   const [projectMode, setProjectMode] = useState<'existing' | 'new'>(
     projects.length > 0 ? 'existing' : 'new'
@@ -73,6 +88,9 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
   const [uploadPercent, setUploadPercent] = useState<number | null>(null);
   const [simStepIndex, setSimStepIndex] = useState<number>(0);
   const [createdJobId, setCreatedJobId] = useState<string | null>(null);
+  const [queueNote, setQueueNote] = useState<string | null>(null);
+
+  const parsedDouyin = parseDouyinInput(douyinInput);
 
   const handleFileChange = (file: File | undefined) => {
     setError(null);
@@ -114,10 +132,88 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
     };
   };
 
+  const handleDouyinTextChange = (value: string) => {
+    setDouyinInput(value);
+    setError(null);
+    setDouyinInfo(null);
+    setDouyinNotice(null);
+
+    const parsed = parseDouyinInput(value);
+    if (parsed) {
+      setDetectedAspect('9:16');
+      if (!episodeTitle.trim()) {
+        setEpisodeTitle(parsed.suggestedTitle);
+      }
+    }
+  };
+
+  const handleInspectDouyin = async () => {
+    setError(null);
+    setDouyinNotice(null);
+    if (!parsedDouyin) {
+      setError(
+        'Chưa nhận diện được link Douyin hợp lệ (dạng v.douyin.com/... hoặc douyin.com/video/...).'
+      );
+      return;
+    }
+
+    if (!isBackendConfigured || !isSupabaseConfigured) {
+      setDouyinInfo({
+        cleanUrl: parsedDouyin.cleanUrl,
+        canonicalUrl: parsedDouyin.cleanUrl,
+        videoId: parsedDouyin.videoId,
+        title: parsedDouyin.suggestedTitle,
+      });
+      setDouyinNotice(
+        'Đã tách link Douyin từ nội dung bạn dán. Ở chế độ Demo, bấm "Bắt đầu dịch phim" để tạo tác vụ mẫu.'
+      );
+      return;
+    }
+
+    setInspectingDouyin(true);
+    try {
+      const info = await inspectDouyinLink(parsedDouyin.cleanUrl);
+      setDouyinInfo(info);
+      if (info.title && (!episodeTitle.trim() || episodeTitle === parsedDouyin.suggestedTitle)) {
+        setEpisodeTitle(info.title.slice(0, 80));
+      }
+      if (info.durationSec && info.durationSec > 0) {
+        setDetectedDuration(Math.round(info.durationSec));
+      }
+      setDouyinNotice(
+        info.note ||
+          (info.directPlayUrl
+            ? 'Đã lấy được thông tin video trực tiếp từ Douyin.'
+            : 'Đã xác thực link Douyin và trích xuất ID video. Worker tải video sẽ kéo file về khi xử lý.')
+      );
+    } catch (err) {
+      setDouyinInfo({
+        cleanUrl: parsedDouyin.cleanUrl,
+        canonicalUrl: parsedDouyin.cleanUrl,
+        videoId: parsedDouyin.videoId,
+        title: parsedDouyin.suggestedTitle,
+      });
+      setDouyinNotice(
+        err instanceof Error
+          ? `${err.message} (Link vẫn được lưu vào hàng đợi khi bạn bấm tạo tác vụ).`
+          : 'Đã tách link Douyin hợp lệ, sẵn sàng lưu vào hàng đợi.'
+      );
+    } finally {
+      setInspectingDouyin(false);
+    }
+  };
+
   const handleStartPipeline = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setQueueNote(null);
 
+    if (sourceMode === 'douyin' && !parsedDouyin) {
+      setError(
+        'Vui lòng dán link Douyin hợp lệ (ví dụ: https://v.douyin.com/... hoặc https://www.douyin.com/video/...).'
+      );
+      return;
+    }
     if (!episodeTitle.trim()) {
       setError('Vui lòng nhập tên tập phim.');
       return;
@@ -137,19 +233,136 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
 
     const extRaw = selectedFile?.name.split('.').pop()?.toUpperCase();
     const fileFormat: 'MP4' | 'MOV' | 'MKV' =
-      extRaw === 'MOV' || extRaw === 'MKV' ? extRaw : 'MP4';
+      sourceMode === 'douyin'
+        ? 'MP4'
+        : extRaw === 'MOV' || extRaw === 'MKV'
+        ? extRaw
+        : 'MP4';
 
     const targetProject = projects.find((p) => p.id === selectedProjectId);
+    const activeAspect: FilmFormat =
+      sourceMode === 'douyin' ? '9:16' : detectedAspect;
     const chosenFormat: FilmFormat =
       projectMode === 'new'
-        ? detectedAspect
-        : targetProject?.format ?? detectedAspect;
+        ? activeAspect
+        : targetProject?.format ?? activeAspect;
 
     const chosenStyle =
       chosenFormat === '9:16' ? SUBTITLE_PRESETS[2].style : SUBTITLE_PRESETS[0].style;
 
-    // Real upload flow via Cloudflare Worker + Backblaze B2 when configured
-    if (isBackendConfigured && isSupabaseConfigured) {
+    // 1. Real Douyin link flow (when Supabase is connected)
+    if (sourceMode === 'douyin' && isSupabaseConfigured && parsedDouyin) {
+      try {
+        setIsSimulating(true);
+        setUploadPercent(null);
+
+        let realProjectId = selectedProjectId;
+        if (projectMode === 'new') {
+          const createdProj = await dbCreateProject(
+            ownerId,
+            newProjectTitle.trim(),
+            '',
+            chosenFormat,
+            'Dự án dịch phim Douyin từ link.'
+          );
+          if (!createdProj) {
+            throw new Error('Không tạo được dự án phim mới trên Supabase.');
+          }
+          realProjectId = createdProj.id;
+          onProjectCreated?.(createdProj);
+        }
+
+        const targetUrl = douyinInfo?.canonicalUrl || parsedDouyin.cleanUrl;
+        const vidId = douyinInfo?.videoId || parsedDouyin.videoId || parsedDouyin.shortCode || 'video';
+        const fallbackFileName = `douyin_${vidId}.mp4`;
+
+        let jobId: string | null = null;
+        let canonicalUrl = targetUrl;
+        let fileName = fallbackFileName;
+        let note: string | undefined;
+
+        if (isBackendConfigured) {
+          try {
+            const res = await importDouyinLink({
+              projectId: realProjectId,
+              episodeTitle: episodeTitle.trim(),
+              douyinUrl: targetUrl,
+              durationSec: detectedDuration || douyinInfo?.durationSec || 60,
+              exportAspect,
+              verticalFillMode,
+              exportQuality,
+              outputMode,
+              subtitleStyle: chosenStyle,
+              voiceoverConfig: DEFAULT_VOICEOVER_CONFIG,
+            });
+            jobId = res.jobId;
+            canonicalUrl = res.canonicalUrl;
+            fileName = res.fileName;
+            note = res.note;
+          } catch (err) {
+            const status = (err as Error & { status?: number }).status;
+            // Fallback to direct Supabase insert if Worker /api/import/douyin isn't updated yet
+            if (status !== 404) {
+              throw err;
+            }
+          }
+        }
+
+        const draftJob: EpisodeJob = {
+          id: jobId ?? `job-${Date.now()}`,
+          projectId: realProjectId,
+          ownerId,
+          episodeTitle: episodeTitle.trim(),
+          fileName,
+          fileFormat: 'MP4',
+          fileSizeBytes: 0,
+          durationSec: detectedDuration || douyinInfo?.durationSec || 60,
+          sourceAspect: chosenFormat,
+          exportAspect,
+          verticalFillMode,
+          exportQuality,
+          outputMode,
+          status: 'Pending',
+          progressPercent: 10,
+          createdAt: 'Vừa xong',
+          updatedAt: 'Vừa xong',
+          previewImageUrl:
+            chosenFormat === '16:9'
+              ? '/src/assets/images/wuxia_series_poster_1797249165173.jpg'
+              : '/src/assets/images/drama_vertical_preview_1797249166059.jpg',
+          sourceType: 'douyin_url',
+          sourceUrl: canonicalUrl,
+          subtitleStyle: chosenStyle,
+          voiceoverConfig: DEFAULT_VOICEOVER_CONFIG,
+          cues: [],
+        };
+
+        if (!jobId) {
+          const insertedId = await dbCreateJobWithCues(draftJob);
+          if (!insertedId) {
+            throw new Error('Không lưu được tác vụ link Douyin vào Supabase.');
+          }
+          draftJob.id = insertedId;
+          note =
+            'Đã lưu link Douyin vào Supabase (hàng đợi Pending). Hãy cập nhật file backend/src/index.ts trên Cloudflare Worker để tự động phân giải link ngắn v.douyin.com.';
+        }
+
+        onCreateJob(draftJob);
+        setCreatedJobId(draftJob.id);
+        setQueueNote(
+          note ||
+            'Đã lưu link Douyin vào hàng đợi Supabase. Worker tải video (Giai đoạn 5) sẽ tự động tải MP4 và nhận diện tiếng Trung.'
+        );
+        setIsSimulating(false);
+      } catch (err) {
+        setIsSimulating(false);
+        setError(err instanceof Error ? err.message : 'Lỗi khi tạo tác vụ từ link Douyin.');
+      }
+      return;
+    }
+
+    // 2. Real upload flow via Cloudflare Worker + Backblaze B2 when configured
+    if (sourceMode === 'upload' && isBackendConfigured && isSupabaseConfigured) {
       if (!selectedFile) {
         setError('Vui lòng chọn file video MP4, MOV hoặc MKV từ máy tính để tải lên.');
         return;
@@ -221,6 +434,7 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
               ? '/src/assets/images/wuxia_series_poster_1797249165173.jpg'
               : '/src/assets/images/drama_vertical_preview_1797249166059.jpg',
           localVideoUrl: videoObjectUrl ?? undefined,
+          sourceType: 'upload',
           subtitleStyle: chosenStyle,
           voiceoverConfig: DEFAULT_VOICEOVER_CONFIG,
           cues: [],
@@ -238,16 +452,25 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
       return;
     }
 
-    // Demo fallback flow
+    // 3. Demo fallback flow (upload or Douyin link)
     const newJobId = `job-${Date.now()}`;
+    const isDouyin = sourceMode === 'douyin';
+    const douyinFileLabel = parsedDouyin?.videoId
+      ? `douyin_${parsedDouyin.videoId}.mp4`
+      : parsedDouyin?.shortCode
+      ? `douyin_${parsedDouyin.shortCode}.mp4`
+      : 'douyin_video.mp4';
+
     const newJob: EpisodeJob = {
       id: newJobId,
       projectId: projectMode === 'existing' ? selectedProjectId : `proj-${Date.now()}`,
       ownerId,
       episodeTitle: episodeTitle.trim(),
-      fileName: selectedFile?.name ?? `${episodeTitle.trim().toLowerCase().replace(/\s+/g, '_')}.mp4`,
+      fileName: isDouyin
+        ? douyinFileLabel
+        : selectedFile?.name ?? `${episodeTitle.trim().toLowerCase().replace(/\s+/g, '_')}.mp4`,
       fileFormat,
-      fileSizeBytes: selectedFile?.size ?? 42_500_000,
+      fileSizeBytes: isDouyin ? 0 : selectedFile?.size ?? 42_500_000,
       durationSec: detectedDuration || 95,
       sourceAspect: chosenFormat,
       exportAspect,
@@ -262,7 +485,9 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
         chosenFormat === '16:9'
           ? '/src/assets/images/wuxia_series_poster_1797249165173.jpg'
           : '/src/assets/images/drama_vertical_preview_1797249166059.jpg',
-      localVideoUrl: videoObjectUrl ?? undefined,
+      localVideoUrl: isDouyin ? undefined : videoObjectUrl ?? undefined,
+      sourceType: isDouyin ? 'douyin_url' : 'upload',
+      sourceUrl: isDouyin ? parsedDouyin?.cleanUrl : undefined,
       subtitleStyle: chosenStyle,
       voiceoverConfig: DEFAULT_VOICEOVER_CONFIG,
       cues: [
@@ -329,7 +554,7 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
           Dịch video mới
         </h1>
         <p className="text-sm text-slate-400 mt-1">
-          Tải video tiếng Trung từ máy tính để đọc thông số thực tế và tạo tác vụ Vietsub / Thuyết minh tiếng Việt.
+          Tải video từ máy tính hoặc dán link Douyin để tạo tác vụ Vietsub và Thuyết minh tiếng Việt.
         </p>
       </div>
 
@@ -338,11 +563,11 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
         <div>
           {isBackendConfigured ? (
             <span>
-              <strong>Đã kết nối Backend Upload thật:</strong> Video sẽ được tải trực tiếp lên kho lưu trữ Backblaze B2 riêng tư qua link ký bảo mật từ Cloudflare Worker và đưa vào hàng đợi xử lý.
+              <strong>Đã kết nối Backend thật:</strong> Video tải từ máy được đẩy thẳng lên Backblaze B2; link Douyin được chuẩn hóa và lưu hàng đợi trên Supabase để Worker kéo video về xử lý.
             </span>
           ) : (
             <span>
-              <strong>Chế độ Demo giao diện:</strong> Trình duyệt đọc dung lượng, thời lượng, tỷ lệ khung hình thật của file bạn chọn. Để tải file lên kho lưu trữ Backblaze B2 thật, hãy hoàn tất Bước 4.2 gắn biến <code>VITE_API_BASE_URL</code>.
+              <strong>Chế độ Demo giao diện:</strong> Hỗ trợ đọc thông số file thật và tách link chia sẻ Douyin. Để tải file lên kho lưu trữ Backblaze B2 & lưu hàng đợi thật, hãy cấu hình biến <code>VITE_API_BASE_URL</code>.
             </span>
           )}
         </div>
@@ -351,63 +576,166 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
       <form onSubmit={handleStartPipeline} className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 space-y-5">
           <div className="p-5 bg-[#0D1224] border border-slate-800/80 rounded-xl space-y-4">
-            <h2 className="font-display text-base font-semibold text-slate-100">
-              1. Chọn tệp video nguồn (MP4, MOV, MKV — tối đa 500 MB)
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="font-display text-base font-semibold text-slate-100">
+                1. Chọn nguồn video tiếng Trung
+              </h2>
 
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="video/mp4,video/quicktime,video/x-matroska,.mp4,.mov,.mkv"
-              className="hidden"
-              onChange={(e) => handleFileChange(e.target.files?.[0])}
-            />
-
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={(e) => {
-                e.preventDefault();
-                handleFileChange(e.dataTransfer.files?.[0]);
-              }}
-              className="w-full p-6 border border-dashed border-slate-700 hover:border-blue-500/70 bg-[#070913] rounded-xl flex flex-col items-center justify-center gap-2 text-center transition-colors"
-            >
-              <UploadCloud className="h-8 w-8 text-blue-400" />
-              <div className="text-sm font-medium text-slate-200">
-                {selectedFile ? selectedFile.name : 'Nhấn để chọn video hoặc kéo thả vào đây'}
+              <div className="flex gap-1 p-1 bg-[#070913] border border-slate-800 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSourceMode('upload');
+                    setError(null);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                    sourceMode === 'upload'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <UploadCloud className="h-3.5 w-3.5" />
+                  <span>Tải từ máy</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSourceMode('douyin');
+                    setDetectedAspect('9:16');
+                    setError(null);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                    sourceMode === 'douyin'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Link2 className="h-3.5 w-3.5" />
+                  <span>Dán link Douyin</span>
+                </button>
               </div>
-              <div className="text-xs text-slate-500">
-                Hỗ trợ phim ngắn Douyin 9:16 và phim bộ 16:9 · Định dạng MP4, MOV, MKV
-              </div>
-            </button>
+            </div>
 
-            {selectedFile && (
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-300 pt-1 font-mono">
-                <span className="inline-flex items-center gap-1.5 text-emerald-300">
-                  <FileVideo className="h-3.5 w-3.5" />
-                  Đã đọc metadata thực
-                </span>
-                <span>Dung lượng: {formatBytes(selectedFile.size)}</span>
-                <span>Thời lượng: {formatDuration(detectedDuration)}</span>
-                <span>
-                  Kích thước: {detectedWidth}×{detectedHeight} ({detectedAspect})
-                </span>
-              </div>
-            )}
+            {sourceMode === 'upload' ? (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="video/mp4,video/quicktime,video/x-matroska,.mp4,.mov,.mkv"
+                  className="hidden"
+                  onChange={(e) => handleFileChange(e.target.files?.[0])}
+                />
 
-            {uploadPercent !== null && (
-              <div className="space-y-1.5 pt-1">
-                <div className="flex justify-between text-xs font-mono">
-                  <span className="text-blue-300">Đang tải lên Backblaze B2...</span>
-                  <span className="text-slate-200">{uploadPercent}%</span>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    handleFileChange(e.dataTransfer.files?.[0]);
+                  }}
+                  className="w-full p-6 border border-dashed border-slate-700 hover:border-blue-500/70 bg-[#070913] rounded-xl flex flex-col items-center justify-center gap-2 text-center transition-colors"
+                >
+                  <UploadCloud className="h-8 w-8 text-blue-400" />
+                  <div className="text-sm font-medium text-slate-200">
+                    {selectedFile
+                      ? selectedFile.name
+                      : 'Nhấn để chọn video hoặc kéo thả vào đây'}
+                  </div>
+                  <div className="text-xs text-slate-500">
+                    Hỗ trợ phim ngắn Douyin 9:16 và phim bộ 16:9 · Định dạng MP4, MOV, MKV (tối đa 500 MB)
+                  </div>
+                </button>
+
+                {selectedFile && (
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-300 pt-1 font-mono">
+                    <span className="inline-flex items-center gap-1.5 text-emerald-300">
+                      <FileVideo className="h-3.5 w-3.5" />
+                      Đã đọc metadata thực
+                    </span>
+                    <span>Dung lượng: {formatBytes(selectedFile.size)}</span>
+                    <span>Thời lượng: {formatDuration(detectedDuration)}</span>
+                    <span>
+                      Kích thước: {detectedWidth}×{detectedHeight} ({detectedAspect})
+                    </span>
+                  </div>
+                )}
+
+                {uploadPercent !== null && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex justify-between text-xs font-mono">
+                      <span className="text-blue-300">Đang tải lên Backblaze B2...</span>
+                      <span className="text-slate-200">{uploadPercent}%</span>
+                    </div>
+                    <div className="h-2 w-full bg-[#070913] rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-blue-600 to-violet-500 transition-all"
+                        style={{ width: `${uploadPercent}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                    Link video Douyin hoặc toàn bộ đoạn chia sẻ từ app Douyin
+                  </label>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <textarea
+                      rows={3}
+                      value={douyinInput}
+                      onChange={(e) => handleDouyinTextChange(e.target.value)}
+                      placeholder="Ví dụ: https://v.douyin.com/iRNBxxxx/ hoặc https://www.douyin.com/video/7456... hoặc dán nguyên đoạn copy từ app Douyin"
+                      className="flex-1 px-3 py-2.5 text-sm bg-[#070913] border border-slate-800 rounded-lg text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
                 </div>
-                <div className="h-2 w-full bg-[#070913] rounded-full overflow-hidden">
-                  <div
-                    className="h-full bg-gradient-to-r from-blue-600 to-violet-500 transition-all"
-                    style={{ width: `${uploadPercent}%` }}
-                  />
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs text-slate-400">
+                    {parsedDouyin ? (
+                      <span className="text-emerald-300 font-mono">
+                        Đã nhận diện link: {parsedDouyin.cleanUrl}
+                        {parsedDouyin.videoId ? ` (ID: ${parsedDouyin.videoId})` : ''}
+                      </span>
+                    ) : (
+                      <span>
+                        Hỗ trợ link ngắn <code className="text-slate-300">v.douyin.com</code> và link web <code className="text-slate-300">douyin.com/video/...</code>
+                      </span>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={!parsedDouyin || inspectingDouyin}
+                    onClick={handleInspectDouyin}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-100 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <Search className="h-3.5 w-3.5" />
+                    <span>{inspectingDouyin ? 'Đang kiểm tra...' : 'Kiểm tra link'}</span>
+                  </button>
                 </div>
+
+                {(douyinInfo || douyinNotice) && (
+                  <div className="p-3.5 rounded-lg bg-[#070913] border border-slate-800 text-xs space-y-1.5">
+                    {douyinInfo && (
+                      <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-slate-300">
+                        <span>Link chuẩn: {douyinInfo.canonicalUrl}</span>
+                        {douyinInfo.videoId && <span>ID: {douyinInfo.videoId}</span>}
+                        <span>Khung hình: 9:16</span>
+                      </div>
+                    )}
+                    {douyinNotice && (
+                      <p className="text-slate-400 leading-relaxed">{douyinNotice}</p>
+                    )}
+                  </div>
+                )}
+
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Lưu ý kỹ thuật: Do Douyin chặn tải trực tiếp từ trình duyệt, hệ thống sẽ lưu link này vào hàng đợi Supabase để Worker Python (dùng <code className="text-slate-400">yt-dlp</code> ở Giai đoạn 5) tải file gốc về kho Backblaze B2 và tự động nhận diện tiếng Trung.
+                </p>
               </div>
             )}
           </div>
@@ -582,7 +910,7 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
               </div>
             </div>
 
-            {(exportAspect === '9:16' || detectedAspect === '9:16') && (
+            {(exportAspect === '9:16' || detectedAspect === '9:16' || sourceMode === 'douyin') && (
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1.5">
                   Xử lý khung hình dọc 9:16 (Không làm méo hình)
@@ -640,9 +968,15 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
               <Play className="h-4 w-4" />
               <span>
                 {isSimulating
-                  ? isBackendConfigured
+                  ? sourceMode === 'douyin'
+                    ? 'Đang gửi link Douyin vào hàng đợi...'
+                    : isBackendConfigured
                     ? 'Đang tải video lên kho lưu trữ...'
                     : 'Đang chạy mô phỏng hàng đợi...'
+                  : sourceMode === 'douyin'
+                  ? isSupabaseConfigured
+                    ? 'Lưu link Douyin & Đưa vào hàng đợi'
+                    : 'Tạo tác vụ từ link Douyin (Demo)'
                   : isBackendConfigured
                   ? 'Tải lên & Đưa vào hàng đợi'
                   : 'Bắt đầu dịch phim (Demo)'}
@@ -654,20 +988,24 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
             <div className="p-5 bg-[#0D1224] border border-slate-800/80 rounded-xl space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-slate-200">
-                  {isBackendConfigured
+                  {isSupabaseConfigured && (isBackendConfigured || sourceMode === 'douyin')
                     ? 'Trạng thái hàng đợi trên Supabase'
                     : 'Tiến độ hàng đợi tác vụ (Demo)'}
                 </span>
                 <span className="font-mono text-xs text-blue-400">
-                  {isBackendConfigured
-                    ? uploadPercent === 100
+                  {isSupabaseConfigured && (isBackendConfigured || sourceMode === 'douyin')
+                    ? sourceMode === 'douyin' || uploadPercent === 100
                       ? 'Đã vào hàng đợi (Pending)'
                       : `${uploadPercent ?? 0}%`
                     : `${Math.round(((simStepIndex + 1) / JOB_PIPELINE_STEPS.length) * 100)}%`}
                 </span>
               </div>
 
-              {!isBackendConfigured && (
+              {queueNote && (
+                <p className="text-xs text-slate-300 leading-relaxed">{queueNote}</p>
+              )}
+
+              {!(isSupabaseConfigured && (isBackendConfigured || sourceMode === 'douyin')) && (
                 <div className="space-y-1.5">
                   {JOB_PIPELINE_STEPS.map((step, idx) => {
                     const done = idx <= simStepIndex;

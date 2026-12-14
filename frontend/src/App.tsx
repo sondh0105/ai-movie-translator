@@ -284,6 +284,11 @@ export default function App() {
     const jobWithRealProj: EpisodeJob = { ...newJob, projectId: targetProjectId };
 
     if (isSupabaseConfigured && supabaseUserId) {
+      const alreadyPersisted = !jobWithRealProj.id.startsWith('job-');
+      if (alreadyPersisted) {
+        setJobs((prev) => [jobWithRealProj, ...prev]);
+        return;
+      }
       const createdJobId = await dbCreateJobWithCues({
         ...jobWithRealProj,
         ownerId: supabaseUserId,

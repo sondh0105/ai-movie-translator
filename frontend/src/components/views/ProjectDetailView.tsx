@@ -122,8 +122,10 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
                       {ep.episodeTitle}
                     </div>
                     <div className="text-xs text-slate-400 mt-1 font-mono">
-                      {ep.fileFormat} · {formatDuration(ep.durationSec)} ·{' '}
-                      {formatBytes(ep.fileSizeBytes)} · {JOB_STATUS_LABELS[ep.status]}
+                      {ep.sourceType === 'douyin_url' ? 'Link Douyin' : ep.fileFormat} ·{' '}
+                      {formatDuration(ep.durationSec)}
+                      {ep.fileSizeBytes > 0 ? ` · ${formatBytes(ep.fileSizeBytes)}` : ''} ·{' '}
+                      {JOB_STATUS_LABELS[ep.status]}
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
