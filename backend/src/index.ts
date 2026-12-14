@@ -282,7 +282,7 @@ function encodeS3Path(path: string): string {
 }
 
 function getS3Config(env: Env) {
-  const endpoint = stripProtocol(cleanStr(env.S3_ENDPOINT));
+  const endpoint = stripProtocol(cleanStr(env.S3_ENDPOINT)).toLowerCase();
   const bucket = cleanStr(env.S3_BUCKET);
   const accessKeyId = cleanStr(env.S3_ACCESS_KEY_ID);
   const secretAccessKey = cleanStr(env.S3_SECRET_ACCESS_KEY);
@@ -301,8 +301,8 @@ function getAmzDates() {
   const now = new Date();
   const iso = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
   return {
-    amzDate: iso, // YYYYMMDDTHHMMSSZ
-    dateStamp: iso.slice(0, 8), // YYYYMMDD
+    amzDate: iso,
+    dateStamp: iso.slice(0, 8),
   };
 }
 
@@ -353,36 +353,139 @@ async function createPresignedS3Url(
   return `https://${endpoint}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
 }
 
-async function putB2BucketCors(env: Env): Promise<{ ok: boolean; status: number; detail: string }> {
+async function configureB2CorsNativeOrS3(
+  env: Env
+): Promise<{ ok: boolean; status: number; message: string }> {
   const { endpoint, bucket, accessKeyId, secretAccessKey, region } = getS3Config(env);
+
+  // 1. Xác thực trực tiếp qua Backblaze B2 Native API (không phụ thuộc chữ ký SigV4)
+  const basicAuth = btoa(`${accessKeyId}:${secretAccessKey}`);
+  const authRes = await fetch('https://api.backblazeb2.com/b2api/v2/b2_authorize_account', {
+    method: 'GET',
+    headers: {
+      Authorization: `Basic ${basicAuth}`,
+    },
+  });
+
+  if (!authRes.ok) {
+    const errText = await authRes.text();
+    return {
+      ok: false,
+      status: authRes.status,
+      message: `Sai S3_ACCESS_KEY_ID hoặc S3_SECRET_ACCESS_KEY trên Cloudflare Worker (Backblaze báo HTTP ${authRes.status}: ${errText.slice(0, 180)}). Hãy kiểm tra lại xem có gõ nhầm chữ I hoa / l thường không, hoặc tạo lại Application Key mới trên Backblaze B2.`,
+    };
+  }
+
+  const authData = (await authRes.json()) as {
+    accountId: string;
+    apiUrl: string;
+    authorizationToken: string;
+    allowed?: {
+      bucketId?: string | null;
+      bucketName?: string | null;
+      capabilities?: string[];
+    };
+  };
+
+  const capabilities = authData.allowed?.capabilities || [];
+
+  // 2. Nếu Key có quyền writeBuckets -> dùng b2_update_bucket để bật CORS chuẩn
+  if (capabilities.includes('writeBuckets')) {
+    let bucketId = authData.allowed?.bucketId || '';
+    if (!bucketId) {
+      const listRes = await fetch(`${authData.apiUrl}/b2api/v2/b2_list_buckets`, {
+        method: 'POST',
+        headers: {
+          Authorization: authData.authorizationToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          accountId: authData.accountId,
+          bucketName: bucket,
+        }),
+      });
+      if (listRes.ok) {
+        const listData = (await listRes.json()) as {
+          buckets?: Array<{ bucketId: string; bucketName: string }>;
+        };
+        const found = (listData.buckets || []).find((b) => b.bucketName === bucket);
+        if (found) bucketId = found.bucketId;
+      }
+    }
+
+    if (bucketId) {
+      const allowedOriginEnv = cleanStr(env.ALLOWED_ORIGIN);
+      const allowedOrigins =
+        !allowedOriginEnv || allowedOriginEnv === '*'
+          ? ['https', 'http://localhost:3000']
+          : [allowedOriginEnv, 'https', 'http://localhost:3000'];
+
+      const updateRes = await fetch(`${authData.apiUrl}/b2api/v2/b2_update_bucket`, {
+        method: 'POST',
+        headers: {
+          Authorization: authData.authorizationToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          accountId: authData.accountId,
+          bucketId,
+          corsRules: [
+            {
+              corsRuleName: 'allowBrowserUploadAndRead',
+              allowedOrigins,
+              allowedOperations: ['s3_put', 's3_get', 's3_head'],
+              allowedHeaders: ['*'],
+              exposeHeaders: ['ETag', 'x-amz-request-id'],
+              maxAgeSeconds: 3600,
+            },
+          ],
+        }),
+      });
+
+      if (updateRes.ok) {
+        return {
+          ok: true,
+          status: 200,
+          message: `Đã cấu hình CORS (s3_put, s3_get, s3_head) thành công cho bucket ${bucket}!`,
+        };
+      }
+
+      const updateErr = await updateRes.text();
+      return {
+        ok: false,
+        status: updateRes.status,
+        message: `Backblaze từ chối cập nhật CORS (HTTP ${updateRes.status}): ${updateErr.slice(0, 220)}`,
+      };
+    }
+  }
+
+  // 3. Thử S3 PutBucketCors theo virtual-hosted style
+  const vhost = `${bucket}.${endpoint}`;
   const { amzDate, dateStamp } = getAmzDates();
   const allowedOriginEnv = cleanStr(env.ALLOWED_ORIGIN);
   const originTag =
     !allowedOriginEnv || allowedOriginEnv === '*'
       ? '<AllowedOrigin>*</AllowedOrigin>'
       : `<AllowedOrigin>${allowedOriginEnv}</AllowedOrigin><AllowedOrigin>http://localhost:3000</AllowedOrigin>`;
-
   const xmlBody = `<CORSConfiguration><CORSRule>${originTag}<AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>POST</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><AllowedHeader>*</AllowedHeader><ExposeHeader>ETag</ExposeHeader><ExposeHeader>x-amz-request-id</ExposeHeader><MaxAgeSeconds>3600</MaxAgeSeconds></CORSRule></CORSConfiguration>`;
 
   const payloadHash = await sha256Hex(xmlBody);
   const contentMd5 = await md5Base64(xmlBody);
   const contentType = 'application/xml';
-  const canonicalUri = `/${encodeRfc3986(bucket)}/`;
-  const canonicalQuery = 'cors=';
-
   const signedHeaders = 'content-md5;content-type;host;x-amz-content-sha256;x-amz-date';
-  const canonicalHeaders = [
-    `content-md5:${contentMd5}`,
-    `content-type:${contentType}`,
-    `host:${endpoint}`,
-    `x-amz-content-sha256:${payloadHash}`,
-    `x-amz-date:${amzDate}`,
-  ].join('\n') + '\n';
+  const canonicalHeaders =
+    [
+      `content-md5:${contentMd5}`,
+      `content-type:${contentType}`,
+      `host:${vhost}`,
+      `x-amz-content-sha256:${payloadHash}`,
+      `x-amz-date:${amzDate}`,
+    ].join('\n') + '\n';
 
   const canonicalRequest = [
     'PUT',
-    canonicalUri,
-    canonicalQuery,
+    '/',
+    'cors=',
     canonicalHeaders,
     signedHeaders,
     payloadHash,
@@ -398,13 +501,11 @@ async function putB2BucketCors(env: Env): Promise<{ ok: boolean; status: number;
 
   const signingKey = await getSigV4Key(secretAccessKey, dateStamp, region, 's3');
   const signature = toHex(await hmacSha256(signingKey, stringToSign));
-
   const authorization = `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
 
-  const res = await fetch(`https://${endpoint}${canonicalUri}?cors`, {
+  const s3Res = await fetch(`https://${vhost}/?cors`, {
     method: 'PUT',
     headers: {
-      Host: endpoint,
       'Content-Type': contentType,
       'Content-MD5': contentMd5,
       'x-amz-content-sha256': payloadHash,
@@ -414,8 +515,20 @@ async function putB2BucketCors(env: Env): Promise<{ ok: boolean; status: number;
     body: xmlBody,
   });
 
-  const detail = await res.text();
-  return { ok: res.ok, status: res.status, detail };
+  if (s3Res.ok) {
+    return {
+      ok: true,
+      status: 200,
+      message: `Đã cấu hình CORS S3 thành công cho bucket ${bucket}!`,
+    };
+  }
+
+  const s3Err = await s3Res.text();
+  return {
+    ok: false,
+    status: s3Res.status,
+    message: `Key Backblaze hợp lệ nhưng chưa có quyền writeBuckets (quyền hiện tại: ${capabilities.join(', ') || 'không rõ'}). Lỗi S3 (HTTP ${s3Res.status}): ${s3Err.slice(0, 180)}`,
+  };
 }
 
 // --- Douyin URL helpers ---
@@ -525,27 +638,17 @@ export default {
           return jsonResponse({ error: 'Chỉ Admin mới có quyền cấu hình CORS Backblaze B2.' }, 403, env, request);
         }
 
-        const result = await putB2BucketCors(env);
+        const result = await configureB2CorsNativeOrS3(env);
         if (!result.ok) {
           return jsonResponse(
-            {
-              error: `Backblaze B2 từ chối cấu hình CORS (HTTP ${result.status}): ${result.detail.slice(0, 260)}`,
-            },
+            { error: result.message },
             result.status >= 400 ? result.status : 500,
             env,
             request
           );
         }
 
-        return jsonResponse(
-          {
-            ok: true,
-            message: `Đã cấu hình CORS (GET/PUT/POST/HEAD) thành công cho bucket ${cleanStr(env.S3_BUCKET)}!`,
-          },
-          200,
-          env,
-          request
-        );
+        return jsonResponse({ ok: true, message: result.message }, 200, env, request);
       }
 
       // 3. Presign upload URL to Backblaze B2
@@ -614,7 +717,6 @@ export default {
 
         if (!insertRes.ok) {
           const err1 = await insertRes.text();
-          // Fallback nếu bảng chưa có cột input_storage_key hoặc source_type
           if (err1.includes('input_storage_key') || err1.includes('source_type')) {
             delete jobPayload.input_storage_key;
             delete jobPayload.source_type;
