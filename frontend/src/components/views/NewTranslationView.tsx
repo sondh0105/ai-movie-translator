@@ -27,7 +27,10 @@ import {
   uploadFileDirectToStorage,
 } from '../../services/backendApi';
 import { parseDouyinInput } from '../../services/douyinParser';
-import { dbCreateJobWithCues, dbCreateProject } from '../../services/supabaseDb';
+import {
+  dbCreateJobWithCues,
+  dbCreateProjectDetailed,
+} from '../../services/supabaseDb';
 import {
   EpisodeJob,
   ExportAspect,
@@ -258,18 +261,20 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
 
         let realProjectId = selectedProjectId;
         if (projectMode === 'new') {
-          const createdProj = await dbCreateProject(
+          const createdRes = await dbCreateProjectDetailed(
             ownerId,
             newProjectTitle.trim(),
             '',
             chosenFormat,
             'Dự án dịch phim Douyin từ link.'
           );
-          if (!createdProj) {
-            throw new Error('Không tạo được dự án phim mới trên Supabase.');
+          if (!createdRes.project) {
+            throw new Error(
+              createdRes.errorMessage || 'Không tạo được dự án phim mới trên Supabase.'
+            );
           }
-          realProjectId = createdProj.id;
-          onProjectCreated?.(createdProj);
+          realProjectId = createdRes.project.id;
+          onProjectCreated?.(createdRes.project);
         }
 
         const targetUrl = douyinInfo?.canonicalUrl || parsedDouyin.cleanUrl;
@@ -302,7 +307,7 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
           } catch (err) {
             const status = (err as Error & { status?: number }).status;
             // Fallback to direct Supabase insert if Worker /api/import/douyin isn't updated yet
-            if (status !== 404) {
+            if (status !== 404 && !(err instanceof TypeError)) {
               throw err;
             }
           }
@@ -375,18 +380,20 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
 
         let realProjectId = selectedProjectId;
         if (projectMode === 'new') {
-          const createdProj = await dbCreateProject(
+          const createdRes = await dbCreateProjectDetailed(
             ownerId,
             newProjectTitle.trim(),
             '',
             chosenFormat,
             'Dự án tạo từ trình tải video.'
           );
-          if (!createdProj) {
-            throw new Error('Không tạo được dự án phim mới trên Supabase.');
+          if (!createdRes.project) {
+            throw new Error(
+              createdRes.errorMessage || 'Không tạo được dự án phim mới trên Supabase.'
+            );
           }
-          realProjectId = createdProj.id;
-          onProjectCreated?.(createdProj);
+          realProjectId = createdRes.project.id;
+          onProjectCreated?.(createdRes.project);
         }
 
         const { jobId, uploadUrl } = await requestPresignedUpload({
