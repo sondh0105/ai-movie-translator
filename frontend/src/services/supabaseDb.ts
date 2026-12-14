@@ -235,18 +235,24 @@ export async function fetchUserWorkspace(userId: string): Promise<{
   return { profile, allUsers, projects, jobs };
 }
 
-export async function dbCreateProject(
+export async function dbCreateProjectDetailed(
   ownerId: string,
   title: string,
   originalTitle: string,
   format: FilmFormat,
   description: string
-): Promise<Project | null> {
-  if (!supabase) return null;
+): Promise<{ project: Project | null; errorMessage?: string }> {
+  if (!supabase) {
+    return { project: null, errorMessage: 'Chưa cấu hình kết nối Supabase.' };
+  }
+
+  const { data: authData } = await supabase.auth.getUser();
+  const realOwnerId = authData.user?.id || ownerId;
+
   const { data, error } = await supabase
     .from('projects')
     .insert({
-      owner_id: ownerId,
+      owner_id: realOwnerId,
       title,
       original_title: originalTitle,
       format,
@@ -255,26 +261,63 @@ export async function dbCreateProject(
     .select()
     .single();
 
-  if (error || !data) return null;
+  if (error || !data) {
+    const rawMsg = error?.message || 'Không rõ lỗi';
+    if (
+      rawMsg.includes('profiles') ||
+      rawMsg.includes('foreign key') ||
+      error?.code === '23503'
+    ) {
+      return {
+        project: null,
+        errorMessage:
+          'Tài khoản của bạn chưa có hồ sơ trong bảng profiles trên Supabase. Hãy chạy câu lệnh SQL tạo profiles & cấp quyền Admin trong Supabase SQL Editor rồi bấm F5.',
+      };
+    }
+    return {
+      project: null,
+      errorMessage: `Lỗi Supabase (${error?.code || 'DB'}): ${rawMsg}`,
+    };
+  }
+
   const p = data as DbProjectRow;
   return {
-    id: p.id,
-    ownerId: p.owner_id,
-    title: p.title,
-    originalTitle: p.original_title || '',
-    category:
-      p.format === '16:9'
-        ? 'Phim bộ Trung Quốc (16:9)'
-        : 'Phim ngắn Douyin (9:16)',
-    format: p.format,
-    coverImageUrl:
-      p.format === '16:9'
-        ? '/src/assets/images/wuxia_series_poster_1797249165173.jpg'
-        : '/src/assets/images/ceo_short_drama_1797249166252.jpg',
-    description: p.description || '',
-    createdAt: p.created_at.slice(0, 10),
-    glossary: [],
+    project: {
+      id: p.id,
+      ownerId: p.owner_id,
+      title: p.title,
+      originalTitle: p.original_title || '',
+      category:
+        p.format === '16:9'
+          ? 'Phim bộ Trung Quốc (16:9)'
+          : 'Phim ngắn Douyin (9:16)',
+      format: p.format,
+      coverImageUrl:
+        p.format === '16:9'
+          ? '/src/assets/images/wuxia_series_poster_1797249165173.jpg'
+          : '/src/assets/images/ceo_short_drama_1797249166252.jpg',
+      description: p.description || '',
+      createdAt: p.created_at.slice(0, 10),
+      glossary: [],
+    },
   };
+}
+
+export async function dbCreateProject(
+  ownerId: string,
+  title: string,
+  originalTitle: string,
+  format: FilmFormat,
+  description: string
+): Promise<Project | null> {
+  const res = await dbCreateProjectDetailed(
+    ownerId,
+    title,
+    originalTitle,
+    format,
+    description
+  );
+  return res.project;
 }
 
 export async function dbAddGlossaryTerm(
