@@ -56,6 +56,19 @@ const PAGE_TITLES: Record<NavPage, string> = {
   admin: 'Trang quản trị Admin',
 };
 
+const GUEST_USER: DemoUser = {
+  id: 'guest',
+  name: 'Chưa đăng nhập',
+  email: 'Vui lòng đăng nhập tài khoản',
+  role: 'user',
+  storageUsedBytes: 0,
+  storageLimitBytes: 5_368_709_120,
+  jobsThisMonth: 0,
+  maxJobsPerMonth: 40,
+  createdAt: '',
+  status: 'active',
+};
+
 export default function App() {
   const [activePage, setActivePage] = useState<NavPage>('dashboard');
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -64,7 +77,7 @@ export default function App() {
   const [syncingDb, setSyncingDb] = useState(false);
 
   const [users, setUsers] = useState<DemoUser[]>(() => {
-    if (isSupabaseConfigured) return INITIAL_DEMO_USERS;
+    if (isSupabaseConfigured) return [GUEST_USER];
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
@@ -78,6 +91,7 @@ export default function App() {
   });
 
   const [currentUserId, setCurrentUserId] = useState<string>(() => {
+    if (isSupabaseConfigured) return GUEST_USER.id;
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
@@ -123,27 +137,44 @@ export default function App() {
   );
   const [selectedJobId, setSelectedJobId] = useState<string>(INITIAL_JOBS[0].id);
 
-  const loadSupabaseData = useCallback(async (uid: string) => {
-    setSyncingDb(true);
-    const data = await fetchUserWorkspace(uid);
-    if (data.profile) {
-      setUsers(data.allUsers);
-      setCurrentUserId(data.profile.id);
-      setProjects(data.projects);
-      setJobs(data.jobs);
-      if (data.projects[0]) setSelectedProjectId(data.projects[0].id);
-      if (data.jobs[0]) setSelectedJobId(data.jobs[0].id);
-    }
-    setSyncingDb(false);
-  }, []);
+  const loadSupabaseData = useCallback(
+    async (uid: string, fallbackEmail?: string, fallbackName?: string) => {
+      setSyncingDb(true);
+      const data = await fetchUserWorkspace(uid);
+      if (data.profile) {
+        setUsers(data.allUsers);
+        setCurrentUserId(data.profile.id);
+        setProjects(data.projects);
+        setJobs(data.jobs);
+        if (data.projects[0]) setSelectedProjectId(data.projects[0].id);
+        if (data.jobs[0]) setSelectedJobId(data.jobs[0].id);
+      } else if (fallbackEmail) {
+        const sessionUser: DemoUser = {
+          ...GUEST_USER,
+          id: uid,
+          name: fallbackName || fallbackEmail.split('@')[0],
+          email: fallbackEmail,
+        };
+        setUsers([sessionUser]);
+        setCurrentUserId(uid);
+      }
+      setSyncingDb(false);
+    },
+    []
+  );
 
   useEffect(() => {
     if (!isSupabaseConfigured || !supabase) return;
 
     void supabase.auth.getSession().then(({ data }) => {
       if (data.session?.user) {
-        setSupabaseUserId(data.session.user.id);
-        void loadSupabaseData(data.session.user.id);
+        const u = data.session.user;
+        setSupabaseUserId(u.id);
+        void loadSupabaseData(
+          u.id,
+          u.email ?? undefined,
+          (u.user_metadata?.full_name as string | undefined) ?? undefined
+        );
       } else {
         setAuthModalOpen(true);
       }
@@ -151,10 +182,17 @@ export default function App() {
 
     const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
       if (session?.user) {
-        setSupabaseUserId(session.user.id);
-        void loadSupabaseData(session.user.id);
+        const u = session.user;
+        setSupabaseUserId(u.id);
+        void loadSupabaseData(
+          u.id,
+          u.email ?? undefined,
+          (u.user_metadata?.full_name as string | undefined) ?? undefined
+        );
       } else {
         setSupabaseUserId(null);
+        setUsers([GUEST_USER]);
+        setCurrentUserId(GUEST_USER.id);
         setProjects([]);
         setJobs([]);
         setAuthModalOpen(true);
