@@ -1,0 +1,6 @@
+{
+  "name": "AI Movie Translator",
+  "description": "Nền tảng AI dịch phim Trung Quốc sang tiếng Việt: tạo phụ đề Vietsub SRT/ASS và thuyết minh tiếng Việt cho phim ngắn 9:16 và phim bộ 16:9.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
