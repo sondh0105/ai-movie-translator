@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { HardDrive, RotateCcw, Shield, UserCheck } from 'lucide-react';
 import { formatBytes } from '../../data/demoData';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
@@ -21,6 +21,10 @@ export const AccountView: React.FC<AccountViewProps> = ({
   const [newPassword, setNewPassword] = useState('');
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setName(currentUser.name);
+  }, [currentUser.name]);
 
   const storagePercent = Math.min(
     100,
