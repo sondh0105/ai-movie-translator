@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { KeyRound, Lock, Mail, User, X } from 'lucide-react';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { DemoUser } from '../types/translator';
 
 interface AuthModalProps {
@@ -8,6 +9,7 @@ interface AuthModalProps {
   users: DemoUser[];
   onLoginUser: (user: DemoUser) => void;
   onRegisterUser: (name: string, email: string) => void;
+  onSupabaseSignedIn: (userId: string) => void;
 }
 
 type AuthTab = 'login' | 'register' | 'forgot';
@@ -18,25 +20,46 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   users,
   onLoginUser,
   onRegisterUser,
+  onSupabaseSignedIn,
 }) => {
   const [tab, setTab] = useState<AuthTab>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
+  const [loading, setLoading] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
-  const handleLogin = (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setFeedback(null);
+
+    if (isSupabaseConfigured && supabase) {
+      setLoading(true);
+      const { data, error: authErr } = await supabase.auth.signInWithPassword({
+        email: email.trim(),
+        password,
+      });
+      setLoading(false);
+      if (authErr || !data.user) {
+        setError(authErr?.message || 'Email hoặc mật khẩu chưa đúng.');
+        return;
+      }
+      onSupabaseSignedIn(data.user.id);
+      onClose();
+      return;
+    }
+
     const matched = users.find(
       (u) => u.email.toLowerCase() === email.trim().toLowerCase()
     );
     if (!matched) {
-      setError('Không tìm thấy tài khoản này trong dữ liệu Demo. Bạn có thể chọn nhanh tài khoản mẫu bên dưới.');
+      setError(
+        'Không tìm thấy tài khoản này trong dữ liệu Demo. Bạn có thể chọn nhanh tài khoản mẫu bên dưới.'
+      );
       return;
     }
     if (matched.status === 'restricted') {
@@ -47,26 +70,73 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     onClose();
   };
 
-  const handleRegister = (e: React.FormEvent) => {
+  const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setFeedback(null);
+
     if (!name.trim() || !email.trim() || password.length < 6) {
       setError('Vui lòng nhập họ tên, email hợp lệ và mật khẩu tối thiểu 6 ký tự.');
       return;
     }
+
+    if (isSupabaseConfigured && supabase) {
+      setLoading(true);
+      const { data, error: signUpErr } = await supabase.auth.signUp({
+        email: email.trim(),
+        password,
+        options: {
+          data: { full_name: name.trim() },
+        },
+      });
+      setLoading(false);
+      if (signUpErr) {
+        setError(signUpErr.message);
+        return;
+      }
+      if (data.session && data.user) {
+        onSupabaseSignedIn(data.user.id);
+        onClose();
+      } else {
+        setFeedback(
+          'Đăng ký thành công! Vui lòng kiểm tra hộp thư email để xác nhận trước khi đăng nhập.'
+        );
+      }
+      return;
+    }
+
     onRegisterUser(name.trim(), email.trim());
     onClose();
   };
 
-  const handleForgot = (e: React.FormEvent) => {
+  const handleForgot = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setFeedback(null);
     if (!email.trim()) {
       setError('Vui lòng nhập email đã đăng ký.');
       return;
     }
+
+    if (isSupabaseConfigured && supabase) {
+      setLoading(true);
+      const { error: resetErr } = await supabase.auth.resetPasswordForEmail(
+        email.trim(),
+        { redirectTo: window.location.origin }
+      );
+      setLoading(false);
+      if (resetErr) {
+        setError(resetErr.message);
+        return;
+      }
+      setFeedback(
+        `Đã gửi liên kết đặt lại mật khẩu tới ${email.trim()}. Hãy kiểm tra cả hộp thư Spam.`
+      );
+      return;
+    }
+
     setFeedback(
-      `DEMO: Khi kết nối Supabase Auth ở Giai đoạn 3, liên kết đặt lại mật khẩu sẽ được gửi về ${email.trim()}.`
+      `DEMO: Khi gắn biến môi trường Supabase, liên kết đặt lại mật khẩu thật sẽ được gửi về ${email.trim()}.`
     );
   };
 
@@ -76,10 +146,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800">
           <div>
             <h2 className="font-display text-lg font-semibold text-slate-50">
-              Tài khoản hệ thống (Demo)
+              {isSupabaseConfigured
+                ? 'Đăng nhập tài khoản'
+                : 'Tài khoản hệ thống (Demo)'}
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Mô phỏng đăng nhập & phân quyền trước khi nối Supabase Auth
+              {isSupabaseConfigured
+                ? 'Xác thực an toàn qua Supabase Auth & Row Level Security'
+                : 'Chế độ Demo cục bộ (chưa gắn cấu hình Supabase)'}
             </p>
           </div>
           <button
@@ -142,9 +216,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <Mail className="h-4 w-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="email"
+                    required
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="tuan.creator@aimovietrans.vn"
+                    placeholder="email@cuaban.com"
                     className="w-full pl-9 pr-3 py-2.5 text-sm bg-[#070913] border border-slate-800 rounded-lg text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-blue-500"
                   />
                 </div>
@@ -158,6 +233,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <Lock className="h-4 w-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="password"
+                    required={isSupabaseConfigured}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="••••••••"
@@ -168,36 +244,43 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
               <button
                 type="submit"
-                className="w-full py-2.5 px-4 text-sm font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors"
+                disabled={loading}
+                className="w-full py-2.5 px-4 text-sm font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-60 rounded-lg transition-colors"
               >
-                Đăng nhập vào Demo
+                {loading
+                  ? 'Đang xác thực...'
+                  : isSupabaseConfigured
+                  ? 'Đăng nhập'
+                  : 'Đăng nhập vào Demo'}
               </button>
 
-              <div className="pt-3 border-t border-slate-800/80 space-y-2">
-                <p className="text-xs text-slate-400">
-                  Chọn nhanh tài khoản để kiểm tra phân quyền:
-                </p>
-                <div className="grid grid-cols-1 gap-2">
-                  {users.slice(0, 2).map((u) => (
-                    <button
-                      key={u.id}
-                      type="button"
-                      onClick={() => {
-                        onLoginUser(u);
-                        onClose();
-                      }}
-                      className="flex items-center justify-between px-3 py-2 text-left bg-[#070913] hover:bg-slate-800/60 border border-slate-800 rounded-lg transition-colors"
-                    >
-                      <span className="text-xs font-medium text-slate-200 truncate">
-                        {u.name}
-                      </span>
-                      <span className="text-xs text-blue-400 font-mono shrink-0">
-                        {u.role === 'admin' ? 'Vai trò Admin' : 'Vai trò User'}
-                      </span>
-                    </button>
-                  ))}
+              {!isSupabaseConfigured && (
+                <div className="pt-3 border-t border-slate-800/80 space-y-2">
+                  <p className="text-xs text-slate-400">
+                    Chọn nhanh tài khoản để kiểm tra phân quyền:
+                  </p>
+                  <div className="grid grid-cols-1 gap-2">
+                    {users.slice(0, 2).map((u) => (
+                      <button
+                        key={u.id}
+                        type="button"
+                        onClick={() => {
+                          onLoginUser(u);
+                          onClose();
+                        }}
+                        className="flex items-center justify-between px-3 py-2 text-left bg-[#070913] hover:bg-slate-800/60 border border-slate-800 rounded-lg transition-colors"
+                      >
+                        <span className="text-xs font-medium text-slate-200 truncate">
+                          {u.name}
+                        </span>
+                        <span className="text-xs text-blue-400 font-mono shrink-0">
+                          {u.role === 'admin' ? 'Vai trò Admin' : 'Vai trò User'}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              )}
             </form>
           )}
 
@@ -211,6 +294,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <User className="h-4 w-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
+                    required
                     value={name}
                     onChange={(e) => setName(e.target.value)}
                     placeholder="Nguyễn Văn A"
@@ -227,6 +311,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <Mail className="h-4 w-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="email"
+                    required
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="email@cuaban.com"
@@ -243,6 +328,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <Lock className="h-4 w-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="password"
+                    required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="••••••••"
@@ -253,9 +339,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
               <button
                 type="submit"
-                className="w-full py-2.5 px-4 text-sm font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors"
+                disabled={loading}
+                className="w-full py-2.5 px-4 text-sm font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-60 rounded-lg transition-colors"
               >
-                Tạo tài khoản Demo
+                {loading
+                  ? 'Đang tạo tài khoản...'
+                  : isSupabaseConfigured
+                  ? 'Đăng ký tài khoản'
+                  : 'Tạo tài khoản Demo'}
               </button>
             </form>
           )}
@@ -270,9 +361,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <KeyRound className="h-4 w-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="email"
+                    required
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="tuan.creator@aimovietrans.vn"
+                    placeholder="email@cuaban.com"
                     className="w-full pl-9 pr-3 py-2.5 text-sm bg-[#070913] border border-slate-800 rounded-lg text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-blue-500"
                   />
                 </div>
@@ -280,9 +372,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
               <button
                 type="submit"
-                className="w-full py-2.5 px-4 text-sm font-medium text-white bg-violet-600 hover:bg-violet-500 rounded-lg transition-colors"
+                disabled={loading}
+                className="w-full py-2.5 px-4 text-sm font-medium text-white bg-violet-600 hover:bg-violet-500 disabled:opacity-60 rounded-lg transition-colors"
               >
-                Gửi yêu cầu đặt lại mật khẩu
+                {loading ? 'Đang gửi...' : 'Gửi yêu cầu đặt lại mật khẩu'}
               </button>
             </form>
           )}

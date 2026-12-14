@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { HardDrive, RotateCcw, Shield, UserCheck } from 'lucide-react';
 import { formatBytes } from '../../data/demoData';
+import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import { DemoUser } from '../../types/translator';
 
 interface AccountViewProps {
@@ -19,18 +20,44 @@ export const AccountView: React.FC<AccountViewProps> = ({
   const [name, setName] = useState(currentUser.name);
   const [newPassword, setNewPassword] = useState('');
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const storagePercent = Math.min(
     100,
     Math.round((currentUser.storageUsedBytes / currentUser.storageLimitBytes) * 100)
   );
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSavedMsg(null);
+    setErrorMsg(null);
     if (!name.trim()) return;
+
     onUpdateProfile(name.trim());
+
+    if (isSupabaseConfigured && supabase && newPassword.trim()) {
+      if (newPassword.trim().length < 6) {
+        setErrorMsg('Mật khẩu mới phải có tối thiểu 6 ký tự.');
+        return;
+      }
+      const { error } = await supabase.auth.updateUser({
+        password: newPassword.trim(),
+      });
+      if (error) {
+        setErrorMsg(`Không thể đổi mật khẩu: ${error.message}`);
+        return;
+      }
+      setNewPassword('');
+      setSavedMsg('Đã cập nhật hồ sơ và mật khẩu mới trên Supabase.');
+      return;
+    }
+
     setNewPassword('');
-    setSavedMsg('Đã cập nhật thông tin tài khoản trong phiên Demo.');
+    setSavedMsg(
+      isSupabaseConfigured
+        ? 'Đã cập nhật thông tin tài khoản vào cơ sở dữ liệu Supabase.'
+        : 'Đã cập nhật thông tin tài khoản trong phiên Demo.'
+    );
   };
 
   return (
@@ -47,6 +74,12 @@ export const AccountView: React.FC<AccountViewProps> = ({
       {savedMsg && (
         <div className="p-3.5 rounded-xl bg-emerald-950/35 border border-emerald-700/50 text-xs text-emerald-200">
           {savedMsg}
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="p-3.5 rounded-xl bg-rose-950/35 border border-rose-700/50 text-xs text-rose-200">
+          {errorMsg}
         </div>
       )}
 
@@ -95,7 +128,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg"
           >
             <UserCheck className="h-3.5 w-3.5" />
-            <span>Chuyển đổi tài khoản Demo</span>
+            <span>{isSupabaseConfigured ? 'Đổi tài khoản' : 'Chuyển đổi tài khoản Demo'}</span>
           </button>
         </div>
       </div>
@@ -135,26 +168,32 @@ export const AccountView: React.FC<AccountViewProps> = ({
 
         <div>
           <label className="block text-xs font-medium text-slate-300 mb-1.5">
-            Đổi mật khẩu mới (tùy chọn — kết nối Supabase ở Giai đoạn 3)
+            Đổi mật khẩu mới (tùy chọn)
           </label>
           <input
             type="password"
             value={newPassword}
             onChange={(e) => setNewPassword(e.target.value)}
-            placeholder="Nhập mật khẩu mới nếu muốn thay đổi"
+            placeholder="Nhập mật khẩu mới nếu muốn thay đổi (tối thiểu 6 ký tự)"
             className="w-full px-3 py-2.5 text-sm bg-[#070913] border border-slate-800 rounded-lg text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-blue-500"
           />
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-          <button
-            type="button"
-            onClick={onResetDemoData}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-300 bg-slate-800/80 hover:bg-slate-800 rounded-lg"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            <span>Khôi phục dữ liệu mẫu ban đầu</span>
-          </button>
+          {!isSupabaseConfigured ? (
+            <button
+              type="button"
+              onClick={onResetDemoData}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-300 bg-slate-800/80 hover:bg-slate-800 rounded-lg"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Khôi phục dữ liệu mẫu ban đầu</span>
+            </button>
+          ) : (
+            <div className="text-xs text-slate-400">
+              Dữ liệu được đồng bộ an toàn trên Supabase PostgreSQL.
+            </div>
+          )}
 
           <button
             type="submit"

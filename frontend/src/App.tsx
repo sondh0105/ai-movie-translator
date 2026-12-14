@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Menu, UserCircle2 } from 'lucide-react';
 import { AuthModal } from './components/AuthModal';
 import { Sidebar } from './components/Sidebar';
@@ -16,6 +16,18 @@ import {
   INITIAL_JOBS,
   INITIAL_PROJECTS,
 } from './data/demoData';
+import { isSupabaseConfigured, supabase } from './lib/supabase';
+import {
+  dbAddGlossaryTerm,
+  dbAdminUpdateUser,
+  dbCreateJobWithCues,
+  dbCreateProject,
+  dbDeleteGlossaryTerm,
+  dbUpdateJobCues,
+  dbUpdateJobFields,
+  dbUpdateProfileName,
+  fetchUserWorkspace,
+} from './services/supabaseDb';
 import {
   DemoUser,
   EpisodeJob,
@@ -48,8 +60,11 @@ export default function App() {
   const [activePage, setActivePage] = useState<NavPage>('dashboard');
   const [mobileOpen, setMobileOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [supabaseUserId, setSupabaseUserId] = useState<string | null>(null);
+  const [syncingDb, setSyncingDb] = useState(false);
 
   const [users, setUsers] = useState<DemoUser[]>(() => {
+    if (isSupabaseConfigured) return INITIAL_DEMO_USERS;
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
@@ -76,6 +91,7 @@ export default function App() {
   });
 
   const [projects, setProjects] = useState<Project[]>(() => {
+    if (isSupabaseConfigured) return [];
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
@@ -89,6 +105,7 @@ export default function App() {
   });
 
   const [jobs, setJobs] = useState<EpisodeJob[]>(() => {
+    if (isSupabaseConfigured) return [];
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
@@ -106,7 +123,51 @@ export default function App() {
   );
   const [selectedJobId, setSelectedJobId] = useState<string>(INITIAL_JOBS[0].id);
 
+  const loadSupabaseData = useCallback(async (uid: string) => {
+    setSyncingDb(true);
+    const data = await fetchUserWorkspace(uid);
+    if (data.profile) {
+      setUsers(data.allUsers);
+      setCurrentUserId(data.profile.id);
+      setProjects(data.projects);
+      setJobs(data.jobs);
+      if (data.projects[0]) setSelectedProjectId(data.projects[0].id);
+      if (data.jobs[0]) setSelectedJobId(data.jobs[0].id);
+    }
+    setSyncingDb(false);
+  }, []);
+
   useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) return;
+
+    void supabase.auth.getSession().then(({ data }) => {
+      if (data.session?.user) {
+        setSupabaseUserId(data.session.user.id);
+        void loadSupabaseData(data.session.user.id);
+      } else {
+        setAuthModalOpen(true);
+      }
+    });
+
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (session?.user) {
+        setSupabaseUserId(session.user.id);
+        void loadSupabaseData(session.user.id);
+      } else {
+        setSupabaseUserId(null);
+        setProjects([]);
+        setJobs([]);
+        setAuthModalOpen(true);
+      }
+    });
+
+    return () => {
+      listener.subscription.unsubscribe();
+    };
+  }, [loadSupabaseData]);
+
+  useEffect(() => {
+    if (isSupabaseConfigured) return;
     try {
       const cleanJobs = jobs.map(({ localVideoUrl: _omit, ...rest }) => rest);
       localStorage.setItem(
@@ -141,37 +202,65 @@ export default function App() {
     setActivePage('voiceover');
   };
 
-  const handleCreateJob = (
+  const handleCreateJob = async (
     newJob: EpisodeJob,
     newProjectTitle?: string,
     newFormat?: FilmFormat
   ) => {
+    let targetProjectId = newJob.projectId;
+
     if (newProjectTitle) {
       const fmt = newFormat ?? '9:16';
-      const newProj: Project = {
-        id: newJob.projectId,
-        ownerId: currentUser.id,
-        title: newProjectTitle,
-        originalTitle: '',
-        category:
-          fmt === '16:9'
-            ? 'Phim bộ Trung Quốc (16:9)'
-            : 'Phim ngắn Douyin (9:16)',
-        format: fmt,
-        coverImageUrl: newJob.previewImageUrl,
-        description: 'Dự án mới tạo từ trình tải video.',
-        createdAt: new Date().toISOString().slice(0, 10),
-        glossary: [],
-      };
-      setProjects((prev) => [newProj, ...prev]);
+      if (isSupabaseConfigured && supabaseUserId) {
+        const createdProj = await dbCreateProject(
+          supabaseUserId,
+          newProjectTitle,
+          '',
+          fmt,
+          'Dự án mới tạo từ trình tải video.'
+        );
+        if (createdProj) {
+          targetProjectId = createdProj.id;
+          setProjects((prev) => [createdProj, ...prev]);
+        }
+      } else {
+        const newProj: Project = {
+          id: newJob.projectId,
+          ownerId: currentUser.id,
+          title: newProjectTitle,
+          originalTitle: '',
+          category:
+            fmt === '16:9'
+              ? 'Phim bộ Trung Quốc (16:9)'
+              : 'Phim ngắn Douyin (9:16)',
+          format: fmt,
+          coverImageUrl: newJob.previewImageUrl,
+          description: 'Dự án mới tạo từ trình tải video.',
+          createdAt: new Date().toISOString().slice(0, 10),
+          glossary: [],
+        };
+        setProjects((prev) => [newProj, ...prev]);
+      }
     }
 
-    setJobs((prev) => [newJob, ...prev]);
+    const jobWithRealProj: EpisodeJob = { ...newJob, projectId: targetProjectId };
 
+    if (isSupabaseConfigured && supabaseUserId) {
+      const createdJobId = await dbCreateJobWithCues({
+        ...jobWithRealProj,
+        ownerId: supabaseUserId,
+      });
+      if (createdJobId) {
+        setJobs((prev) => [{ ...jobWithRealProj, id: createdJobId }, ...prev]);
+      }
+      return;
+    }
+
+    setJobs((prev) => [jobWithRealProj, ...prev]);
     window.setTimeout(() => {
       setJobs((prev) =>
         prev.map((j) =>
-          j.id === newJob.id
+          j.id === jobWithRealProj.id
             ? { ...j, status: 'Completed', progressPercent: 100 }
             : j
         )
@@ -179,12 +268,26 @@ export default function App() {
     }, 4000);
   };
 
-  const handleCreateProject = (
+  const handleCreateProject = async (
     title: string,
     originalTitle: string,
     format: FilmFormat,
     description: string
   ) => {
+    if (isSupabaseConfigured && supabaseUserId) {
+      const created = await dbCreateProject(
+        supabaseUserId,
+        title,
+        originalTitle,
+        format,
+        description || 'Dự án dịch phim Trung Quốc sang tiếng Việt.'
+      );
+      if (created) {
+        setProjects((prev) => [created, ...prev]);
+      }
+      return;
+    }
+
     const newProj: Project = {
       id: `proj-${Date.now()}`,
       ownerId: currentUser.id,
@@ -206,7 +309,19 @@ export default function App() {
     setProjects((prev) => [newProj, ...prev]);
   };
 
-  const handleAddGlossaryTerm = (projectId: string, term: GlossaryTerm) => {
+  const handleAddGlossaryTerm = async (projectId: string, term: GlossaryTerm) => {
+    if (isSupabaseConfigured && supabaseUserId) {
+      const saved = await dbAddGlossaryTerm(projectId, supabaseUserId, term);
+      if (saved) {
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.id === projectId ? { ...p, glossary: [saved, ...p.glossary] } : p
+          )
+        );
+      }
+      return;
+    }
+
     setProjects((prev) =>
       prev.map((p) =>
         p.id === projectId ? { ...p, glossary: [term, ...p.glossary] } : p
@@ -214,7 +329,7 @@ export default function App() {
     );
   };
 
-  const handleRemoveGlossaryTerm = (projectId: string, termId: string) => {
+  const handleRemoveGlossaryTerm = async (projectId: string, termId: string) => {
     setProjects((prev) =>
       prev.map((p) =>
         p.id === projectId
@@ -222,18 +337,25 @@ export default function App() {
           : p
       )
     );
+    if (isSupabaseConfigured) {
+      await dbDeleteGlossaryTerm(termId);
+    }
   };
 
   const handleUpdateCues = (jobId: string, cues: SubtitleCue[]) => {
-    setJobs((prev) =>
-      prev.map((j) => (j.id === jobId ? { ...j, cues } : j))
-    );
+    setJobs((prev) => prev.map((j) => (j.id === jobId ? { ...j, cues } : j)));
+    if (isSupabaseConfigured && supabaseUserId) {
+      void dbUpdateJobCues(jobId, supabaseUserId, cues);
+    }
   };
 
   const handleUpdateStyle = (jobId: string, subtitleStyle: SubtitleStyleConfig) => {
     setJobs((prev) =>
       prev.map((j) => (j.id === jobId ? { ...j, subtitleStyle } : j))
     );
+    if (isSupabaseConfigured) {
+      void dbUpdateJobFields(jobId, { subtitle_style: subtitleStyle });
+    }
   };
 
   const handleUpdateExportSettings = (
@@ -246,6 +368,12 @@ export default function App() {
         j.id === jobId ? { ...j, exportAspect, verticalFillMode } : j
       )
     );
+    if (isSupabaseConfigured) {
+      void dbUpdateJobFields(jobId, {
+        export_aspect: exportAspect,
+        vertical_fill_mode: verticalFillMode,
+      });
+    }
   };
 
   const handleUpdateVoiceConfig = (
@@ -255,6 +383,9 @@ export default function App() {
     setJobs((prev) =>
       prev.map((j) => (j.id === jobId ? { ...j, voiceoverConfig } : j))
     );
+    if (isSupabaseConfigured) {
+      void dbUpdateJobFields(jobId, { voiceover_config: voiceoverConfig });
+    }
   };
 
   const handleRetryJob = (jobId: string) => {
@@ -263,14 +394,21 @@ export default function App() {
         j.id === jobId
           ? {
               ...j,
-              status: 'Completed',
-              progressPercent: 100,
+              status: isSupabaseConfigured ? 'Pending' : 'Completed',
+              progressPercent: isSupabaseConfigured ? 0 : 100,
               errorMessage: undefined,
-              updatedAt: 'Vừa chạy lại (Demo)',
+              updatedAt: 'Vừa chạy lại',
             }
           : j
       )
     );
+    if (isSupabaseConfigured) {
+      void dbUpdateJobFields(jobId, {
+        status: 'Pending',
+        progress_percent: 0,
+        error_message: null,
+      });
+    }
   };
 
   const handleRegisterUser = (name: string, email: string) => {
@@ -294,22 +432,36 @@ export default function App() {
     setUsers((prev) =>
       prev.map((u) => (u.id === currentUser.id ? { ...u, name } : u))
     );
+    if (isSupabaseConfigured && supabaseUserId) {
+      void dbUpdateProfileName(supabaseUserId, name);
+    }
   };
 
   const handleChangeUserRole = (userId: string, role: UserRole) => {
     setUsers((prev) =>
       prev.map((u) => (u.id === userId ? { ...u, role } : u))
     );
+    if (isSupabaseConfigured) {
+      void dbAdminUpdateUser(userId, { role });
+    }
   };
 
   const handleToggleUserStatus = (userId: string) => {
+    const target = users.find((u) => u.id === userId);
+    const nextStatus = target?.status === 'active' ? 'restricted' : 'active';
     setUsers((prev) =>
-      prev.map((u) =>
-        u.id === userId
-          ? { ...u, status: u.status === 'active' ? 'restricted' : 'active' }
-          : u
-      )
+      prev.map((u) => (u.id === userId ? { ...u, status: nextStatus } : u))
     );
+    if (isSupabaseConfigured) {
+      void dbAdminUpdateUser(userId, { status: nextStatus });
+    }
+  };
+
+  const handleLogout = async () => {
+    if (isSupabaseConfigured && supabase) {
+      await supabase.auth.signOut();
+    }
+    setAuthModalOpen(true);
   };
 
   const handleResetDemoData = () => {
@@ -340,7 +492,7 @@ export default function App() {
         mobileOpen={mobileOpen}
         onCloseMobile={() => setMobileOpen(false)}
         onOpenAuth={() => setAuthModalOpen(true)}
-        onLogout={() => setAuthModalOpen(true)}
+        onLogout={handleLogout}
       />
 
       <div className="flex-1 min-w-0 flex flex-col">
@@ -365,7 +517,13 @@ export default function App() {
           </div>
 
           <div className="hidden md:flex items-center gap-6 text-xs text-slate-400 whitespace-nowrap shrink-0">
-            <span>Bản Demo Giao Diện (Giai đoạn 2)</span>
+            <span>
+              {syncingDb
+                ? 'Đang tải dữ liệu Supabase...'
+                : isSupabaseConfigured
+                ? 'Đã kết nối Supabase Auth & DB'
+                : 'Bản Demo Giao Diện (Chưa gắn Supabase)'}
+            </span>
           </div>
 
           <button
@@ -374,7 +532,13 @@ export default function App() {
             className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-200 bg-[#0D1224] hover:bg-slate-800 border border-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
             <UserCircle2 className="h-4 w-4 text-blue-400" />
-            <span>{currentUser.role === 'admin' ? 'Admin' : currentUser.name}</span>
+            <span>
+              {isSupabaseConfigured && !supabaseUserId
+                ? 'Đăng nhập'
+                : currentUser.role === 'admin'
+                ? 'Admin'
+                : currentUser.name}
+            </span>
           </button>
         </header>
 
@@ -393,7 +557,7 @@ export default function App() {
           {activePage === 'translate-new' && (
             <NewTranslationView
               projects={projects}
-              ownerId={currentUser.id}
+              ownerId={supabaseUserId ?? currentUser.id}
               onCreateJob={handleCreateJob}
               onOpenSubtitleEditor={handleOpenSubtitleEditor}
             />
@@ -484,6 +648,10 @@ export default function App() {
           }
         }}
         onRegisterUser={handleRegisterUser}
+        onSupabaseSignedIn={(uid) => {
+          setSupabaseUserId(uid);
+          void loadSupabaseData(uid);
+        }}
       />
     </div>
   );
