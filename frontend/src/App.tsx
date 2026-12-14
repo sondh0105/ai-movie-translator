@@ -559,6 +559,7 @@ export default function App() {
               projects={projects}
               ownerId={supabaseUserId ?? currentUser.id}
               onCreateJob={handleCreateJob}
+              onProjectCreated={(proj) => setProjects((prev) => [proj, ...prev])}
               onOpenSubtitleEditor={handleOpenSubtitleEditor}
             />
           )}

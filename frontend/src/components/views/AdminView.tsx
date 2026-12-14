@@ -1,6 +1,7 @@
-import React from 'react';
-import { HardDrive, ShieldCheck, Users } from 'lucide-react';
+import React, { useState } from 'react';
+import { HardDrive, Settings2, ShieldCheck, Users } from 'lucide-react';
 import { formatBytes, JOB_STATUS_LABELS } from '../../data/demoData';
+import { configureBackblazeCors, isBackendConfigured } from '../../services/backendApi';
 import { DemoUser, EpisodeJob, UserRole } from '../../types/translator';
 
 interface AdminViewProps {
@@ -16,21 +17,71 @@ export const AdminView: React.FC<AdminViewProps> = ({
   onChangeUserRole,
   onToggleUserStatus,
 }) => {
+  const [corsMsg, setCorsMsg] = useState<string | null>(null);
+  const [corsError, setCorsError] = useState<string | null>(null);
+  const [corsBusy, setCorsBusy] = useState(false);
+
   const totalStorage = users.reduce((acc, u) => acc + u.storageUsedBytes, 0);
   const runningJobs = jobs.filter(
     (j) => j.status !== 'Completed' && j.status !== 'Failed'
   ).length;
 
+  const handleSetupCors = async () => {
+    setCorsMsg(null);
+    setCorsError(null);
+    setCorsBusy(true);
+    try {
+      const msg = await configureBackblazeCors();
+      setCorsMsg(msg);
+    } catch (err) {
+      setCorsError(
+        err instanceof Error ? err.message : 'Lỗi khi cấu hình CORS.'
+      );
+    } finally {
+      setCorsBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="font-display text-2xl font-semibold text-slate-50">
-          Trang quản trị Admin
-        </h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Phân quyền người dùng, giám sát hàng đợi toàn hệ thống và kiểm soát dung lượng lưu trữ miễn phí.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+          <h1 className="font-display text-2xl font-semibold text-slate-50">
+            Trang quản trị Admin
+          </h1>
+          <p className="text-sm text-slate-400 mt-1">
+            Phân quyền người dùng, giám sát hàng đợi toàn hệ thống và kiểm soát dung lượng lưu trữ miễn phí.
+          </p>
+        </div>
+
+        {isBackendConfigured && (
+          <button
+            type="button"
+            disabled={corsBusy}
+            onClick={handleSetupCors}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-violet-600 hover:bg-violet-500 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            <Settings2 className="h-4 w-4" />
+            <span>
+              {corsBusy
+                ? 'Đang cấu hình CORS...'
+                : 'Cấu hình CORS Backblaze B2 tự động'}
+            </span>
+          </button>
+        )}
       </div>
+
+      {corsMsg && (
+        <div className="p-3.5 rounded-xl bg-emerald-950/35 border border-emerald-700/50 text-xs text-emerald-200">
+          {corsMsg}
+        </div>
+      )}
+
+      {corsError && (
+        <div className="p-3.5 rounded-xl bg-rose-950/35 border border-rose-700/50 text-xs text-rose-200">
+          {corsError}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="p-5 bg-[#0D1224] border border-slate-800/80 rounded-xl space-y-2">

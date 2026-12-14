@@ -14,6 +14,14 @@ import {
   JOB_STATUS_LABELS,
   SUBTITLE_PRESETS,
 } from '../../data/demoData';
+import { isSupabaseConfigured } from '../../lib/supabase';
+import {
+  isBackendConfigured,
+  markUploadComplete,
+  requestPresignedUpload,
+  uploadFileDirectToStorage,
+} from '../../services/backendApi';
+import { dbCreateProject } from '../../services/supabaseDb';
 import {
   EpisodeJob,
   ExportAspect,
@@ -26,6 +34,7 @@ interface NewTranslationViewProps {
   projects: Project[];
   ownerId: string;
   onCreateJob: (job: EpisodeJob, newProjectTitle?: string, newFormat?: FilmFormat) => void;
+  onProjectCreated?: (project: Project) => void;
   onOpenSubtitleEditor: (jobId: string) => void;
 }
 
@@ -33,6 +42,7 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
   projects,
   ownerId,
   onCreateJob,
+  onProjectCreated,
   onOpenSubtitleEditor,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -44,7 +54,9 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
   const [detectedHeight, setDetectedHeight] = useState<number>(0);
   const [detectedAspect, setDetectedAspect] = useState<FilmFormat>('9:16');
 
-  const [projectMode, setProjectMode] = useState<'existing' | 'new'>('existing');
+  const [projectMode, setProjectMode] = useState<'existing' | 'new'>(
+    projects.length > 0 ? 'existing' : 'new'
+  );
   const [selectedProjectId, setSelectedProjectId] = useState<string>(
     projects[0]?.id ?? ''
   );
@@ -58,6 +70,7 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
 
   const [error, setError] = useState<string | null>(null);
   const [isSimulating, setIsSimulating] = useState(false);
+  const [uploadPercent, setUploadPercent] = useState<number | null>(null);
   const [simStepIndex, setSimStepIndex] = useState<number>(0);
   const [createdJobId, setCreatedJobId] = useState<string | null>(null);
 
@@ -68,6 +81,11 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
     const ext = file.name.split('.').pop()?.toUpperCase();
     if (!ext || !['MP4', 'MOV', 'MKV'].includes(ext)) {
       setError('Chỉ hỗ trợ định dạng video MP4, MOV hoặc MKV.');
+      return;
+    }
+
+    if (file.size > 524_288_000) {
+      setError('Dung lượng video tối đa là 500 MB mỗi lần tải lên.');
       return;
     }
 
@@ -96,7 +114,7 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
     };
   };
 
-  const handleStartDemoPipeline = (e: React.FormEvent) => {
+  const handleStartPipeline = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
@@ -108,6 +126,10 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
       setError('Vui lòng nhập tên bộ phim mới.');
       return;
     }
+    if (projectMode === 'existing' && !selectedProjectId) {
+      setError('Vui lòng chọn hoặc tạo một bộ phim trước.');
+      return;
+    }
     if (!rightsConfirmed) {
       setError('Bạn cần xác nhận có quyền sử dụng, dịch và phân phối video này.');
       return;
@@ -117,13 +139,107 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
     const fileFormat: 'MP4' | 'MOV' | 'MKV' =
       extRaw === 'MOV' || extRaw === 'MKV' ? extRaw : 'MP4';
 
-    const newJobId = `job-${Date.now()}`;
     const targetProject = projects.find((p) => p.id === selectedProjectId);
     const chosenFormat: FilmFormat =
       projectMode === 'new'
         ? detectedAspect
         : targetProject?.format ?? detectedAspect;
 
+    const chosenStyle =
+      chosenFormat === '9:16' ? SUBTITLE_PRESETS[2].style : SUBTITLE_PRESETS[0].style;
+
+    // Real upload flow via Cloudflare Worker + Backblaze B2 when configured
+    if (isBackendConfigured && isSupabaseConfigured) {
+      if (!selectedFile) {
+        setError('Vui lòng chọn file video MP4, MOV hoặc MKV từ máy tính để tải lên.');
+        return;
+      }
+
+      try {
+        setIsSimulating(true);
+        setUploadPercent(0);
+        setSimStepIndex(1);
+
+        let realProjectId = selectedProjectId;
+        if (projectMode === 'new') {
+          const createdProj = await dbCreateProject(
+            ownerId,
+            newProjectTitle.trim(),
+            '',
+            chosenFormat,
+            'Dự án tạo từ trình tải video.'
+          );
+          if (!createdProj) {
+            throw new Error('Không tạo được dự án phim mới trên Supabase.');
+          }
+          realProjectId = createdProj.id;
+          onProjectCreated?.(createdProj);
+        }
+
+        const { jobId, uploadUrl } = await requestPresignedUpload({
+          projectId: realProjectId,
+          episodeTitle: episodeTitle.trim(),
+          fileName: selectedFile.name,
+          fileFormat,
+          fileSizeBytes: selectedFile.size,
+          durationSec: detectedDuration || 60,
+          sourceAspect: chosenFormat,
+          exportAspect,
+          verticalFillMode,
+          exportQuality,
+          outputMode,
+          subtitleStyle: chosenStyle,
+          voiceoverConfig: DEFAULT_VOICEOVER_CONFIG,
+        });
+
+        await uploadFileDirectToStorage(uploadUrl, selectedFile, (pct) => {
+          setUploadPercent(pct);
+        });
+
+        await markUploadComplete(jobId);
+
+        const realJob: EpisodeJob = {
+          id: jobId,
+          projectId: realProjectId,
+          ownerId,
+          episodeTitle: episodeTitle.trim(),
+          fileName: selectedFile.name,
+          fileFormat,
+          fileSizeBytes: selectedFile.size,
+          durationSec: detectedDuration || 60,
+          sourceAspect: chosenFormat,
+          exportAspect,
+          verticalFillMode,
+          exportQuality,
+          outputMode,
+          status: 'Pending',
+          progressPercent: 10,
+          createdAt: 'Vừa xong',
+          updatedAt: 'Vừa xong',
+          previewImageUrl:
+            chosenFormat === '16:9'
+              ? '/src/assets/images/wuxia_series_poster_1797249165173.jpg'
+              : '/src/assets/images/drama_vertical_preview_1797249166059.jpg',
+          localVideoUrl: videoObjectUrl ?? undefined,
+          subtitleStyle: chosenStyle,
+          voiceoverConfig: DEFAULT_VOICEOVER_CONFIG,
+          cues: [],
+        };
+
+        onCreateJob(realJob);
+        setCreatedJobId(jobId);
+        setSimStepIndex(0);
+        setIsSimulating(false);
+      } catch (err) {
+        setIsSimulating(false);
+        setUploadPercent(null);
+        setError(err instanceof Error ? err.message : 'Lỗi khi tải video lên.');
+      }
+      return;
+    }
+
+    // Demo fallback flow
+    const newJobId = `job-${Date.now()}`;
     const newJob: EpisodeJob = {
       id: newJobId,
       projectId: projectMode === 'existing' ? selectedProjectId : `proj-${Date.now()}`,
@@ -147,8 +263,7 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
           ? '/src/assets/images/wuxia_series_poster_1797249165173.jpg'
           : '/src/assets/images/drama_vertical_preview_1797249166059.jpg',
       localVideoUrl: videoObjectUrl ?? undefined,
-      subtitleStyle:
-        chosenFormat === '9:16' ? SUBTITLE_PRESETS[2].style : SUBTITLE_PRESETS[0].style,
+      subtitleStyle: chosenStyle,
       voiceoverConfig: DEFAULT_VOICEOVER_CONFIG,
       cues: [
         {
@@ -221,15 +336,23 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
       <div className="flex items-start gap-3 p-4 rounded-xl bg-blue-950/30 border border-blue-800/50 text-xs text-blue-200">
         <Info className="h-4 w-4 text-blue-400 shrink-0 mt-0.5" />
         <div>
-          <strong>Chế độ Demo giao diện:</strong> Khi bạn chọn video từ máy tính, trình duyệt sẽ đọc dung lượng, thời lượng, tỷ lệ khung hình thật và phát trực tiếp ở Trình chỉnh sửa phụ đề. Bước đẩy file lên Backblaze B2 và chạy Whisper/Gemini đang chạy mô phỏng để bạn kiểm thử luồng trước khi kết nối API ở Giai đoạn 4–6.
+          {isBackendConfigured ? (
+            <span>
+              <strong>Đã kết nối Backend Upload thật:</strong> Video sẽ được tải trực tiếp lên kho lưu trữ Backblaze B2 riêng tư qua link ký bảo mật từ Cloudflare Worker và đưa vào hàng đợi xử lý.
+            </span>
+          ) : (
+            <span>
+              <strong>Chế độ Demo giao diện:</strong> Trình duyệt đọc dung lượng, thời lượng, tỷ lệ khung hình thật của file bạn chọn. Để tải file lên kho lưu trữ Backblaze B2 thật, hãy hoàn tất Bước 4.2 gắn biến <code>VITE_API_BASE_URL</code>.
+            </span>
+          )}
         </div>
       </div>
 
-      <form onSubmit={handleStartDemoPipeline} className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <form onSubmit={handleStartPipeline} className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 space-y-5">
           <div className="p-5 bg-[#0D1224] border border-slate-800/80 rounded-xl space-y-4">
             <h2 className="font-display text-base font-semibold text-slate-100">
-              1. Chọn tệp video nguồn (MP4, MOV, MKV)
+              1. Chọn tệp video nguồn (MP4, MOV, MKV — tối đa 500 MB)
             </h2>
 
             <input
@@ -270,6 +393,21 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
                 <span>
                   Kích thước: {detectedWidth}×{detectedHeight} ({detectedAspect})
                 </span>
+              </div>
+            )}
+
+            {uploadPercent !== null && (
+              <div className="space-y-1.5 pt-1">
+                <div className="flex justify-between text-xs font-mono">
+                  <span className="text-blue-300">Đang tải lên Backblaze B2...</span>
+                  <span className="text-slate-200">{uploadPercent}%</span>
+                </div>
+                <div className="h-2 w-full bg-[#070913] rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-blue-600 to-violet-500 transition-all"
+                    style={{ width: `${uploadPercent}%` }}
+                  />
+                </div>
               </div>
             )}
           </div>
@@ -314,6 +452,9 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
                   onChange={(e) => setSelectedProjectId(e.target.value)}
                   className="w-full px-3 py-2.5 text-sm bg-[#070913] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-blue-500"
                 >
+                  {projects.length === 0 && (
+                    <option value="">Chưa có phim — hãy chọn &ldquo;Tạo bộ phim mới&rdquo;</option>
+                  )}
                   {projects.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.title} ({p.format})
@@ -497,7 +638,15 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
               className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 text-sm font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-60 rounded-lg transition-colors"
             >
               <Play className="h-4 w-4" />
-              <span>{isSimulating ? 'Đang chạy mô phỏng hàng đợi...' : 'Bắt đầu dịch phim (Demo)'}</span>
+              <span>
+                {isSimulating
+                  ? isBackendConfigured
+                    ? 'Đang tải video lên kho lưu trữ...'
+                    : 'Đang chạy mô phỏng hàng đợi...'
+                  : isBackendConfigured
+                  ? 'Tải lên & Đưa vào hàng đợi'
+                  : 'Bắt đầu dịch phim (Demo)'}
+              </span>
             </button>
           </div>
 
@@ -505,30 +654,37 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
             <div className="p-5 bg-[#0D1224] border border-slate-800/80 rounded-xl space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-slate-200">
-                  Tiến độ hàng đợi tác vụ (Demo)
+                  {isBackendConfigured
+                    ? 'Trạng thái hàng đợi trên Supabase'
+                    : 'Tiến độ hàng đợi tác vụ (Demo)'}
                 </span>
                 <span className="font-mono text-xs text-blue-400">
-                  {Math.round(((simStepIndex + 1) / JOB_PIPELINE_STEPS.length) * 100)}%
+                  {isBackendConfigured
+                    ? uploadPercent === 100
+                      ? 'Đã vào hàng đợi (Pending)'
+                      : `${uploadPercent ?? 0}%`
+                    : `${Math.round(((simStepIndex + 1) / JOB_PIPELINE_STEPS.length) * 100)}%`}
                 </span>
               </div>
-              <div className="space-y-1.5">
-                {JOB_PIPELINE_STEPS.map((step, idx) => {
-                  const done = idx <= simStepIndex;
-                  return (
-                    <div
-                      key={step}
-                      className={`flex items-center justify-between text-xs py-1 ${
-                        done ? 'text-slate-100' : 'text-slate-500'
-                      }`}
-                    >
-                      <span>{JOB_STATUS_LABELS[step]}</span>
-                      <span className="font-mono">
-                        {done ? 'Xong' : 'Chờ'}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
+
+              {!isBackendConfigured && (
+                <div className="space-y-1.5">
+                  {JOB_PIPELINE_STEPS.map((step, idx) => {
+                    const done = idx <= simStepIndex;
+                    return (
+                      <div
+                        key={step}
+                        className={`flex items-center justify-between text-xs py-1 ${
+                          done ? 'text-slate-100' : 'text-slate-500'
+                        }`}
+                      >
+                        <span>{JOB_STATUS_LABELS[step]}</span>
+                        <span className="font-mono">{done ? 'Xong' : 'Chờ'}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
 
               {!isSimulating && createdJobId && (
                 <button
