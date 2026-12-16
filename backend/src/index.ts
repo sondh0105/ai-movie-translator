@@ -1,258 +1,180 @@
 export interface Env {
-  SUPABASE_URL?: string;
-  SUPABASE_ANON_KEY?: string;
-  SUPABASE_SERVICE_ROLE_KEY?: string;
-  S3_ENDPOINT?: string;
-  S3_BUCKET?: string;
-  S3_ACCESS_KEY_ID?: string;
-  S3_SECRET_ACCESS_KEY?: string;
   ALLOWED_ORIGIN?: string;
+  SUPABASE_URL: string;
+  SUPABASE_ANON_KEY: string;
+  SUPABASE_SERVICE_ROLE_KEY?: string;
+  S3_ENDPOINT: string;
+  S3_BUCKET: string;
+  S3_ACCESS_KEY_ID: string;
+  S3_SECRET_ACCESS_KEY: string;
   GROQ_API_KEY?: string;
   GEMINI_API_KEY?: string;
+  GITHUB_PAT?: string;
+  GITHUB_REPO?: string;
 }
 
-interface ProfileRow {
-  id: string;
+interface AuthResult {
+  userId: string;
   email: string;
-  full_name?: string;
   role: 'user' | 'admin';
-  status: 'active' | 'restricted';
-  storage_used_bytes?: number;
-  storage_limit_bytes?: number;
-  jobs_this_month?: number;
-  max_jobs_per_month?: number;
+  userAuthHeader: string;
 }
 
-interface RawCueInput {
-  startSec: number;
-  endSec: number;
-  chineseText: string;
-}
+const enc = new TextEncoder();
 
-function cleanStr(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : '';
-}
-
-function stripTrailingSlash(value: string): string {
-  return value.replace(/\/+$/, '');
-}
-
-function stripProtocol(value: string): string {
-  return value.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
-}
-
-function getCorsHeaders(env: Env, request: Request): Record<string, string> {
-  const configured = cleanStr(env.ALLOWED_ORIGIN);
-  const reqOrigin = request.headers.get('Origin') || '*';
-  const allowOrigin =
-    !configured || configured === '*' ? '*' : configured.includes(reqOrigin) ? reqOrigin : configured;
-
+function corsHeaders(origin: string | null, env: Env): Record<string, string> {
+  const allowed = env.ALLOWED_ORIGIN?.trim() || '*';
+  const allowOrigin = allowed === '*' ? '*' : origin || allowed;
   return {
     'Access-Control-Allow-Origin': allowOrigin,
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     'Access-Control-Max-Age': '86400',
   };
 }
 
-function jsonResponse(
-  body: unknown,
+function json(
+  data: unknown,
   status: number,
-  env: Env,
-  request: Request
+  origin: string | null,
+  env: Env
 ): Response {
-  return new Response(JSON.stringify(body), {
+  return new Response(JSON.stringify(data), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
-      ...getCorsHeaders(env, request),
+      ...corsHeaders(origin, env),
     },
   });
 }
 
-function supabaseAdminHeaders(env: Env): Record<string, string> {
-  const serviceKey = cleanStr(env.SUPABASE_SERVICE_ROLE_KEY);
-  const headers: Record<string, string> = {
-    apikey: serviceKey,
-    'Content-Type': 'application/json',
-    Accept: 'application/json',
-    'User-Agent': 'Cloudflare-Worker/1.0',
-  };
-  if (serviceKey && !serviceKey.startsWith('sb_secret_')) {
-    headers.Authorization = `Bearer ${serviceKey}`;
+function supabaseAdminHeaders(env: Env, userAuthHeader?: string): Record<string, string> {
+  const svc = env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '';
+  if (svc) {
+    const h: Record<string, string> = {
+      apikey: svc,
+      'Content-Type': 'application/json',
+      'User-Agent': 'Cloudflare-Worker/1.0',
+    };
+    if (!svc.startsWith('sb_secret_')) {
+      h.Authorization = `Bearer ${svc}`;
+    }
+    return h;
   }
-  return headers;
-}
-
-function supabaseUserHeaders(env: Env, authHeader: string): Record<string, string> {
   return {
-    apikey: cleanStr(env.SUPABASE_ANON_KEY),
-    Authorization: authHeader,
+    apikey: env.SUPABASE_ANON_KEY.trim(),
+    Authorization: userAuthHeader || '',
     'Content-Type': 'application/json',
-    Accept: 'application/json',
+    'User-Agent': 'Cloudflare-Worker/1.0',
   };
 }
 
 async function supaRestFetch(
   env: Env,
-  authHeader: string,
   path: string,
-  init: RequestInit = {}
+  init: RequestInit,
+  userAuthHeader?: string
 ): Promise<Response> {
-  const supaUrl = stripTrailingSlash(cleanStr(env.SUPABASE_URL));
-  const serviceKey = cleanStr(env.SUPABASE_SERVICE_ROLE_KEY);
-  const customHeaders = (init.headers as Record<string, string>) || {};
+  const baseUrl = env.SUPABASE_URL.trim().replace(/\/+$/, '');
+  const primaryHeaders = {
+    ...supabaseAdminHeaders(env, userAuthHeader),
+    ...((init.headers as Record<string, string>) || {}),
+  };
+  let res = await fetch(`${baseUrl}/rest/v1/${path}`, {
+    ...init,
+    headers: primaryHeaders,
+  });
 
-  if (serviceKey) {
-    const adminRes = await fetch(`${supaUrl}${path}`, {
+  if (
+    (res.status === 401 || res.status === 403) &&
+    userAuthHeader &&
+    env.SUPABASE_SERVICE_ROLE_KEY
+  ) {
+    res = await fetch(`${baseUrl}/rest/v1/${path}`, {
       ...init,
       headers: {
-        ...supabaseAdminHeaders(env),
-        ...customHeaders,
+        apikey: env.SUPABASE_ANON_KEY.trim(),
+        Authorization: userAuthHeader,
+        'Content-Type': 'application/json',
+        'User-Agent': 'Cloudflare-Worker/1.0',
+        ...((init.headers as Record<string, string>) || {}),
       },
     });
-    if (adminRes.ok) {
-      return adminRes;
-    }
   }
-
-  return fetch(`${supaUrl}${path}`, {
-    ...init,
-    headers: {
-      ...supabaseUserHeaders(env, authHeader),
-      ...customHeaders,
-    },
-  });
+  return res;
 }
 
 async function verifyUserAndProfile(
   request: Request,
   env: Env
-): Promise<{
-  ok: true;
-  userId: string;
-  email: string;
-  authHeader: string;
-  profile: ProfileRow;
-} | {
-  ok: false;
-  status: number;
-  error: string;
-}> {
-  const supaUrl = stripTrailingSlash(cleanStr(env.SUPABASE_URL));
-  const anonKey = cleanStr(env.SUPABASE_ANON_KEY);
-  const serviceKey = cleanStr(env.SUPABASE_SERVICE_ROLE_KEY);
-
-  if (!supaUrl || !anonKey) {
-    return {
-      ok: false,
-      status: 500,
-      error: `Worker đang thiếu biến SUPABASE_URL hoặc SUPABASE_ANON_KEY. Hiện có: ${JSON.stringify(Object.keys(env))}`,
-    };
-  }
-
+): Promise<AuthResult> {
   const authHeader = request.headers.get('Authorization') || '';
   if (!authHeader.startsWith('Bearer ')) {
-    return { ok: false, status: 401, error: 'Thiếu token đăng nhập (Authorization Bearer).' };
+    throw new Error('Thiếu token đăng nhập.');
   }
-
-  const userRes = await fetch(`${supaUrl}/auth/v1/user`, {
-    method: 'GET',
+  const baseUrl = env.SUPABASE_URL.trim().replace(/\/+$/, '');
+  const userRes = await fetch(`${baseUrl}/auth/v1/user`, {
     headers: {
-      apikey: anonKey,
+      apikey: env.SUPABASE_ANON_KEY.trim(),
       Authorization: authHeader,
+      'User-Agent': 'Cloudflare-Worker/1.0',
     },
   });
-
   if (!userRes.ok) {
-    const errText = await userRes.text();
-    return {
-      ok: false,
-      status: 401,
-      error: `Phiên đăng nhập không hợp lệ hoặc đã hết hạn (${userRes.status}): ${errText.slice(0, 120)}`,
-    };
+    throw new Error('Phiên đăng nhập không hợp lệ hoặc đã hết hạn.');
+  }
+  const userData = (await userRes.json()) as { id: string; email?: string };
+  if (!userData?.id) {
+    throw new Error('Không xác thực được tài khoản.');
   }
 
-  const userData = (await userRes.json()) as { id?: string; email?: string };
-  if (!userData.id) {
-    return { ok: false, status: 401, error: 'Không đọc được ID tài khoản từ Supabase Auth.' };
+  const profRes = await supaRestFetch(
+    env,
+    `profiles?id=eq.${encodeURIComponent(userData.id)}&select=id,email,role,status`,
+    { method: 'GET' },
+    authHeader
+  );
+  if (!profRes.ok) {
+    throw new Error('Không tìm thấy hồ sơ người dùng trên Supabase.');
   }
-
-  const profilePath = `/rest/v1/profiles?id=eq.${encodeURIComponent(userData.id)}&select=*&limit=1`;
-  let rows: ProfileRow[] = [];
-  let lastStatus = 0;
-  let lastBody = '';
-
-  if (serviceKey) {
-    const adminProfRes = await fetch(`${supaUrl}${profilePath}`, {
-      method: 'GET',
-      headers: supabaseAdminHeaders(env),
-    });
-    if (adminProfRes.ok) {
-      rows = (await adminProfRes.json()) as ProfileRow[];
-    } else {
-      lastStatus = adminProfRes.status;
-      lastBody = await adminProfRes.text();
-    }
+  const rows = (await profRes.json()) as Array<{
+    id: string;
+    email: string;
+    role: 'user' | 'admin';
+    status: string;
+  }>;
+  const profile = rows[0];
+  if (!profile) {
+    throw new Error('Tài khoản chưa có hồ sơ trong bảng profiles.');
   }
-
-  if (rows.length === 0) {
-    const userProfRes = await fetch(`${supaUrl}${profilePath}`, {
-      method: 'GET',
-      headers: supabaseUserHeaders(env, authHeader),
-    });
-    if (userProfRes.ok) {
-      rows = (await userProfRes.json()) as ProfileRow[];
-    } else {
-      lastStatus = userProfRes.status;
-      lastBody = await userProfRes.text();
-    }
-  }
-
-  if (rows.length === 0) {
-    return {
-      ok: false,
-      status: lastStatus || 404,
-      error: lastStatus
-        ? `Lỗi đọc hồ sơ Supabase (HTTP ${lastStatus}): ${lastBody.slice(0, 180)}`
-        : `Tài khoản ${userData.email || userData.id} chưa có hồ sơ trong bảng public.profiles.`,
-    };
+  if (profile.status === 'restricted') {
+    throw new Error('Tài khoản đang bị giới hạn quyền sử dụng.');
   }
 
   return {
-    ok: true,
-    userId: userData.id,
-    email: userData.email || rows[0].email,
-    authHeader,
-    profile: rows[0],
+    userId: profile.id,
+    email: profile.email || userData.email || '',
+    role: profile.role || 'user',
+    userAuthHeader: authHeader,
   };
 }
 
-// --- AWS SigV4 helpers for Backblaze B2 S3 API ---
-const encoder = new TextEncoder();
-
-function toHex(buffer: ArrayBuffer): string {
-  return Array.from(new Uint8Array(buffer))
+function toHex(buf: ArrayBuffer): string {
+  return Array.from(new Uint8Array(buf))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
 }
 
-async function sha256Hex(text: string): Promise<string> {
-  const hash = await crypto.subtle.digest('SHA-256', encoder.encode(text));
-  return toHex(hash);
+async function sha256Hex(data: string | Uint8Array): Promise<string> {
+  const bytes = typeof data === 'string' ? enc.encode(data) : data;
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return toHex(digest);
 }
 
-async function md5Base64(text: string): Promise<string> {
-  const hash = await crypto.subtle.digest('MD5', encoder.encode(text));
-  const bytes = new Uint8Array(hash);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
-
-async function hmacSha256(key: ArrayBuffer | Uint8Array, message: string): Promise<ArrayBuffer> {
+async function hmacSha256(
+  key: Uint8Array | ArrayBuffer,
+  data: string
+): Promise<ArrayBuffer> {
   const cryptoKey = await crypto.subtle.importKey(
     'raw',
     key,
@@ -260,91 +182,69 @@ async function hmacSha256(key: ArrayBuffer | Uint8Array, message: string): Promi
     false,
     ['sign']
   );
-  return crypto.subtle.sign('HMAC', cryptoKey, encoder.encode(message));
-}
-
-async function getSigV4Key(
-  secretKey: string,
-  dateStamp: string,
-  region: string,
-  service = 's3'
-): Promise<ArrayBuffer> {
-  const kDate = await hmacSha256(encoder.encode(`AWS4${secretKey}`), dateStamp);
-  const kRegion = await hmacSha256(kDate, region);
-  const kService = await hmacSha256(kRegion, service);
-  return hmacSha256(kService, 'aws4_request');
+  return crypto.subtle.sign('HMAC', cryptoKey, enc.encode(data));
 }
 
 function encodeRfc3986(str: string): string {
   return encodeURIComponent(str).replace(
     /[!'()*]/g,
-    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+    (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase()
   );
 }
 
-function encodeS3Path(path: string): string {
-  return path
-    .split('/')
-    .map((seg) => encodeRfc3986(seg))
-    .join('/');
+function inferRegionFromEndpoint(endpoint: string): string {
+  const m = endpoint.match(/^s3\.([a-z0-9-]+)\.backblazeb2\.com/i);
+  return m ? m[1] : 'us-east-005';
 }
 
-function getS3Config(env: Env) {
-  const endpoint = stripProtocol(cleanStr(env.S3_ENDPOINT)).toLowerCase();
-  const bucket = cleanStr(env.S3_BUCKET);
-  const accessKeyId = cleanStr(env.S3_ACCESS_KEY_ID);
-  const secretAccessKey = cleanStr(env.S3_SECRET_ACCESS_KEY);
-
-  if (!endpoint || !bucket || !accessKeyId || !secretAccessKey) {
-    throw new Error('Worker đang thiếu cấu hình Backblaze B2 (S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY).');
-  }
-
-  const parts = endpoint.split('.');
-  const region = parts.length >= 2 && parts[0] === 's3' ? parts[1] : 'us-east-1';
-
-  return { endpoint, bucket, accessKeyId, secretAccessKey, region };
-}
-
-function getAmzDates() {
-  const now = new Date();
-  const iso = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
-  return {
-    amzDate: iso,
-    dateStamp: iso.slice(0, 8),
-  };
-}
-
-async function createPresignedS3Url(
+async function presignS3Url(
   env: Env,
   method: 'GET' | 'PUT',
   objectKey: string,
-  expiresSec = 3600
+  expiresSec = 3600,
+  contentType?: string
 ): Promise<string> {
-  const { endpoint, bucket, accessKeyId, secretAccessKey, region } = getS3Config(env);
-  const { amzDate, dateStamp } = getAmzDates();
+  const cleanEndpoint = env.S3_ENDPOINT.trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '');
+  const cleanBucket = env.S3_BUCKET.trim();
+  const region = inferRegionFromEndpoint(cleanEndpoint);
+
+  const now = new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const dateStamp = amzDate.slice(0, 8);
   const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
-  const canonicalUri = `/${encodeS3Path(`${bucket}/${objectKey}`)}`;
 
-  const params: Record<string, string> = {
-    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
-    'X-Amz-Credential': `${accessKeyId}/${credentialScope}`,
-    'X-Amz-Date': amzDate,
-    'X-Amz-Expires': String(expiresSec),
-    'X-Amz-SignedHeaders': 'host',
-  };
+  const cleanKey = objectKey.replace(/^\/+/, '');
+  const encodedKey = cleanKey
+    .split('/')
+    .map((part) => encodeRfc3986(part))
+    .join('/');
+  const canonicalUri = `/${encodeRfc3986(cleanBucket)}/${encodedKey}`;
 
-  const canonicalQuery = Object.keys(params)
-    .sort()
-    .map((k) => `${encodeRfc3986(k)}=${encodeRfc3986(params[k])}`)
+  const signedHeadersList = contentType ? 'content-type;host' : 'host';
+  const canonicalHeaders = contentType
+    ? `content-type:${contentType}\nhost:${cleanEndpoint}\n`
+    : `host:${cleanEndpoint}\n`;
+
+  const queryParams: Array<[string, string]> = [
+    ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
+    ['X-Amz-Credential', `${env.S3_ACCESS_KEY_ID.trim()}/${credentialScope}`],
+    ['X-Amz-Date', amzDate],
+    ['X-Amz-Expires', String(expiresSec)],
+    ['X-Amz-SignedHeaders', signedHeadersList],
+  ];
+  queryParams.sort((a, b) => a[0].localeCompare(b[0]));
+  const canonicalQuery = queryParams
+    .map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`)
     .join('&');
 
-  const canonicalHeaders = `host:${endpoint}\n`;
   const canonicalRequest = [
     method,
     canonicalUri,
     canonicalQuery,
     canonicalHeaders,
-    'host',
+    signedHeadersList,
     'UNSIGNED-PAYLOAD',
   ].join('\n');
 
@@ -355,257 +255,172 @@ async function createPresignedS3Url(
     await sha256Hex(canonicalRequest),
   ].join('\n');
 
-  const signingKey = await getSigV4Key(secretAccessKey, dateStamp, region, 's3');
-  const signature = toHex(await hmacSha256(signingKey, stringToSign));
+  const kDate = await hmacSha256(
+    enc.encode('AWS4' + env.S3_SECRET_ACCESS_KEY.trim()),
+    dateStamp
+  );
+  const kRegion = await hmacSha256(kDate, region);
+  const kService = await hmacSha256(kRegion, 's3');
+  const kSigning = await hmacSha256(kService, 'aws4_request');
+  const signature = toHex(await hmacSha256(kSigning, stringToSign));
 
-  return `https://${endpoint}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+  return `https://${cleanEndpoint}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
 }
 
-async function configureB2CorsNativeOrS3(
-  env: Env
-): Promise<{ ok: boolean; status: number; message: string }> {
-  const { endpoint, bucket, accessKeyId, secretAccessKey, region } = getS3Config(env);
+async function configureBackblazeCorsNative(env: Env): Promise<string> {
+  const keyId = env.S3_ACCESS_KEY_ID.trim();
+  const appKey = env.S3_SECRET_ACCESS_KEY.trim();
+  const bucketName = env.S3_BUCKET.trim();
+  const basicAuth = btoa(`${keyId}:${appKey}`);
 
-  const basicAuth = btoa(`${accessKeyId}:${secretAccessKey}`);
-  const authRes = await fetch('https://api.backblazeb2.com/b2api/v2/b2_authorize_account', {
-    method: 'GET',
-    headers: {
-      Authorization: `Basic ${basicAuth}`,
-    },
-  });
-
+  const authRes = await fetch(
+    'https://api.backblazeb2.com/b2api/v2/b2_authorize_account',
+    {
+      method: 'GET',
+      headers: { Authorization: `Basic ${basicAuth}` },
+    }
+  );
+  const authBodyText = await authRes.text();
   if (!authRes.ok) {
-    const errText = await authRes.text();
-    return {
-      ok: false,
-      status: authRes.status,
-      message: `Sai S3_ACCESS_KEY_ID hoặc S3_SECRET_ACCESS_KEY trên Cloudflare Worker (Backblaze báo HTTP ${authRes.status}: ${errText.slice(0, 180)}).`,
-    };
+    throw new Error(
+      `Sai S3_ACCESS_KEY_ID hoặc S3_SECRET_ACCESS_KEY trên Cloudflare Worker (Backblaze báo HTTP ${authRes.status}: ${authBodyText}).`
+    );
   }
-
-  const authData = (await authRes.json()) as {
+  const authJson = JSON.parse(authBodyText) as {
     accountId: string;
     apiUrl: string;
     authorizationToken: string;
-    allowed?: {
-      bucketId?: string | null;
-      bucketName?: string | null;
-      capabilities?: string[];
-    };
   };
 
-  const capabilities = authData.allowed?.capabilities || [];
-
-  if (capabilities.includes('writeBuckets')) {
-    let bucketId = authData.allowed?.bucketId || '';
-    if (!bucketId) {
-      const listRes = await fetch(`${authData.apiUrl}/b2api/v2/b2_list_buckets`, {
-        method: 'POST',
-        headers: {
-          Authorization: authData.authorizationToken,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          accountId: authData.accountId,
-          bucketName: bucket,
-        }),
-      });
-      if (listRes.ok) {
-        const listData = (await listRes.json()) as {
-          buckets?: Array<{ bucketId: string; bucketName: string }>;
-        };
-        const found = (listData.buckets || []).find((b) => b.bucketName === bucket);
-        if (found) bucketId = found.bucketId;
-      }
-    }
-
-    if (bucketId) {
-      const allowedOriginEnv = cleanStr(env.ALLOWED_ORIGIN);
-      const allowedOrigins =
-        !allowedOriginEnv || allowedOriginEnv === '*'
-          ? ['https', 'http://localhost:3000']
-          : [allowedOriginEnv, 'https', 'http://localhost:3000'];
-
-      const updateRes = await fetch(`${authData.apiUrl}/b2api/v2/b2_update_bucket`, {
-        method: 'POST',
-        headers: {
-          Authorization: authData.authorizationToken,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          accountId: authData.accountId,
-          bucketId,
-          corsRules: [
-            {
-              corsRuleName: 'allowBrowserUploadAndRead',
-              allowedOrigins,
-              allowedOperations: ['s3_put', 's3_get', 's3_head'],
-              allowedHeaders: ['*'],
-              exposeHeaders: ['ETag', 'x-amz-request-id'],
-              maxAgeSeconds: 3600,
-            },
-          ],
-        }),
-      });
-
-      if (updateRes.ok) {
-        return {
-          ok: true,
-          status: 200,
-          message: `Đã cấu hình CORS (s3_put, s3_get, s3_head) thành công cho bucket ${bucket}!`,
-        };
-      }
-
-      const updateErr = await updateRes.text();
-      return {
-        ok: false,
-        status: updateRes.status,
-        message: `Backblaze từ chối cập nhật CORS (HTTP ${updateRes.status}): ${updateErr.slice(0, 220)}`,
-      };
-    }
-  }
-
-  const vhost = `${bucket}.${endpoint}`;
-  const { amzDate, dateStamp } = getAmzDates();
-  const allowedOriginEnv = cleanStr(env.ALLOWED_ORIGIN);
-  const originTag =
-    !allowedOriginEnv || allowedOriginEnv === '*'
-      ? '<AllowedOrigin>*</AllowedOrigin>'
-      : `<AllowedOrigin>${allowedOriginEnv}</AllowedOrigin><AllowedOrigin>http://localhost:3000</AllowedOrigin>`;
-  const xmlBody = `<CORSConfiguration><CORSRule>${originTag}<AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>POST</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><AllowedHeader>*</AllowedHeader><ExposeHeader>ETag</ExposeHeader><ExposeHeader>x-amz-request-id</ExposeHeader><MaxAgeSeconds>3600</MaxAgeSeconds></CORSRule></CORSConfiguration>`;
-
-  const payloadHash = await sha256Hex(xmlBody);
-  const contentMd5 = await md5Base64(xmlBody);
-  const contentType = 'application/xml';
-  const signedHeaders = 'content-md5;content-type;host;x-amz-content-sha256;x-amz-date';
-  const canonicalHeaders =
-    [
-      `content-md5:${contentMd5}`,
-      `content-type:${contentType}`,
-      `host:${vhost}`,
-      `x-amz-content-sha256:${payloadHash}`,
-      `x-amz-date:${amzDate}`,
-    ].join('\n') + '\n';
-
-  const canonicalRequest = [
-    'PUT',
-    '/',
-    'cors=',
-    canonicalHeaders,
-    signedHeaders,
-    payloadHash,
-  ].join('\n');
-
-  const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
-  const stringToSign = [
-    'AWS4-HMAC-SHA256',
-    amzDate,
-    credentialScope,
-    await sha256Hex(canonicalRequest),
-  ].join('\n');
-
-  const signingKey = await getSigV4Key(secretAccessKey, dateStamp, region, 's3');
-  const signature = toHex(await hmacSha256(signingKey, stringToSign));
-  const authorization = `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
-
-  const s3Res = await fetch(`https://${vhost}/?cors`, {
-    method: 'PUT',
+  const listRes = await fetch(`${authJson.apiUrl}/b2api/v2/b2_list_buckets`, {
+    method: 'POST',
     headers: {
-      'Content-Type': contentType,
-      'Content-MD5': contentMd5,
-      'x-amz-content-sha256': payloadHash,
-      'x-amz-date': amzDate,
-      Authorization: authorization,
+      Authorization: authJson.authorizationToken,
+      'Content-Type': 'application/json',
     },
-    body: xmlBody,
+    body: JSON.stringify({
+      accountId: authJson.accountId,
+      bucketName,
+    }),
   });
-
-  if (s3Res.ok) {
-    return {
-      ok: true,
-      status: 200,
-      message: `Đã cấu hình CORS S3 thành công cho bucket ${bucket}!`,
-    };
-  }
-
-  const s3Err = await s3Res.text();
-  return {
-    ok: false,
-    status: s3Res.status,
-    message: `Key Backblaze hợp lệ nhưng chưa có quyền writeBuckets (quyền hiện tại: ${capabilities.join(', ') || 'không rõ'}). Lỗi S3 (HTTP ${s3Res.status}): ${s3Err.slice(0, 180)}`,
+  const listData = (await listRes.json()) as {
+    buckets?: Array<{ bucketId: string; bucketName: string }>;
+    message?: string;
   };
-}
-
-// --- Douyin URL helpers ---
-function extractFirstUrl(rawText: string): string {
-  const match = rawText.match(/https?:\/\/[^\s"'<>]+/i);
-  return match ? match[0].replace(/[),.!?;:]+$/, '') : rawText.trim();
-}
-
-function extractDouyinVideoId(url: string): string | null {
-  const m1 = url.match(/\/video\/(\d{8,})/);
-  if (m1) return m1[1];
-  const m2 = url.match(/[?&](?:modal_id|vid|aweme_id)=(\d{8,})/);
-  if (m2) return m2[1];
-  return null;
-}
-
-async function resolveDouyinUrl(rawInput: string) {
-  const cleanUrl = extractFirstUrl(rawInput);
-  if (!/^https?:\/\//i.test(cleanUrl)) {
-    throw new Error('Link Douyin không hợp lệ. Vui lòng dán link bắt đầu bằng https://');
+  const bucket = listData.buckets?.find((b) => b.bucketName === bucketName);
+  if (!bucket) {
+    throw new Error(
+      `Không tìm thấy bucket "${bucketName}" (hoặc key chưa được cấp quyền Read/Write trên bucket này).`
+    );
   }
 
-  let canonicalUrl = cleanUrl;
-  let title = '';
+  const updRes = await fetch(`${authJson.apiUrl}/b2api/v2/b2_update_bucket`, {
+    method: 'POST',
+    headers: {
+      Authorization: authJson.authorizationToken,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      accountId: authJson.accountId,
+      bucketId: bucket.bucketId,
+      corsRules: [
+        {
+          corsRuleName: 'allowWebUploadAndPlayback',
+          allowedOrigins: ['*'],
+          allowedOperations: ['s3_put', 's3_get', 's3_head'],
+          allowedHeaders: ['*'],
+          exposeHeaders: ['ETag', 'Content-Length', 'Content-Range'],
+          maxAgeSeconds: 3600,
+        },
+      ],
+    }),
+  });
+  if (!updRes.ok) {
+    const errTxt = await updRes.text();
+    throw new Error(
+      `Backblaze B2 từ chối cập nhật CORS (HTTP ${updRes.status}): ${errTxt}. Hãy tạo Application Key chọn "Allow access to: All" + "Read and Write".`
+    );
+  }
+  return `Đã cấu hình CORS (s3_put, s3_get, s3_head) thành công cho bucket ${bucketName}!`;
+}
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6000);
-    const res = await fetch(cleanUrl, {
-      method: 'GET',
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
-        Accept: 'text/html,application/xhtml+xml',
-      },
+function normalizeDouyinUrl(rawUrl: string): {
+  cleanUrl: string;
+  canonicalUrl: string;
+  videoId: string | null;
+} {
+  const urlMatch = rawUrl.match(/https?:\/\/[^\s]+/i);
+  const cleanUrl = (urlMatch ? urlMatch[0] : rawUrl).trim();
+  const idMatch = cleanUrl.match(/\/video\/(\d+)/);
+  const videoId = idMatch ? idMatch[1] : null;
+  const canonicalUrl = videoId
+    ? `https://www.douyin.com/video/${videoId}`
+    : cleanUrl;
+  return { cleanUrl, canonicalUrl, videoId };
+}
+
+async function callGroqWhisper(
+  env: Env,
+  audioBlob: Blob,
+  fileName: string,
+  offsetSec = 0
+): Promise<Array<{ startSec: number; endSec: number; chineseText: string }>> {
+  const groqKey = env.GROQ_API_KEY?.trim();
+  if (!groqKey) {
+    const err = new Error(
+      'Chưa cấu hình GROQ_API_KEY trên Cloudflare Worker để tách lời thoại tiếng Trung.'
+    ) as Error & { code?: string };
+    err.code = 'MISSING_GROQ_API_KEY';
+    throw err;
+  }
+
+  const form = new FormData();
+  form.append('file', audioBlob, fileName);
+  form.append('model', 'whisper-large-v3-turbo');
+  form.append('language', 'zh');
+  form.append('response_format', 'verbose_json');
+  form.append('timestamp_granularities[]', 'segment');
+
+  const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${groqKey}` },
+    body: form,
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`Groq Whisper báo lỗi (HTTP ${res.status}): ${text}`);
+  }
+  const parsed = JSON.parse(text) as {
+    text?: string;
+    segments?: Array<{ start: number; end: number; text: string }>;
+  };
+
+  const segments = (parsed.segments || [])
+    .map((s) => ({
+      startSec: Number((Math.max(0, s.start) + offsetSec).toFixed(2)),
+      endSec: Number((Math.max(s.start + 0.4, s.end) + offsetSec).toFixed(2)),
+      chineseText: (s.text || '').trim(),
+    }))
+    .filter((s) => s.chineseText.length > 0);
+
+  if (segments.length === 0 && parsed.text?.trim()) {
+    segments.push({
+      startSec: offsetSec,
+      endSec: offsetSec + 5,
+      chineseText: parsed.text.trim(),
     });
-    clearTimeout(timer);
-
-    if (res.url && res.url.startsWith('http')) {
-      canonicalUrl = res.url.split('?')[0].includes('/video/') ? res.url.split('?')[0] : res.url;
-    }
-    const html = await res.text();
-    const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
-    if (titleMatch && titleMatch[1] && !titleMatch[1].includes('验证码')) {
-      title = titleMatch[1].replace(/\s*-\s*抖音\s*$/, '').trim();
-    }
-  } catch {
-    // Douyin có thể chặn IP datacenter của Cloudflare; vẫn giữ URL gốc để Worker yt-dlp xử lý.
   }
-
-  const videoId = extractDouyinVideoId(canonicalUrl) || extractDouyinVideoId(cleanUrl);
-  if (videoId && !canonicalUrl.includes('/video/')) {
-    canonicalUrl = `https://www.douyin.com/video/${videoId}`;
-  }
-
-  return {
-    cleanUrl,
-    canonicalUrl,
-    videoId,
-    title: title || undefined,
-    note: videoId
-      ? `Đã nhận diện video Douyin ID ${videoId}. Tác vụ sẽ được lưu vào hàng đợi Supabase.`
-      : 'Đã chuẩn hóa link Douyin. Video thực sẽ được tải bởi Worker yt-dlp ở Giai đoạn 8.',
-  };
+  return segments;
 }
 
-// --- AI Translation batching via Gemini ---
-async function translateBatchWithGemini(
-  geminiKey: string,
-  batch: Array<{ index: number; chineseText: string }>,
+async function callGeminiTranslateBatch(
+  env: Env,
+  cues: Array<{
+    index: number;
+    startSec: number;
+    endSec: number;
+    chineseText: string;
+  }>,
   glossary: Array<{ chinese: string; vietnamese: string; category: string }>
 ): Promise<
   Array<{
@@ -615,28 +430,40 @@ async function translateBatchWithGemini(
     characterName: string;
   }>
 > {
+  const geminiKey = env.GEMINI_API_KEY?.trim();
+  if (!geminiKey) {
+    const err = new Error(
+      'Chưa cấu hình GEMINI_API_KEY trên Cloudflare Worker để dịch phụ đề sang tiếng Việt.'
+    ) as Error & { code?: string };
+    err.code = 'MISSING_GEMINI_API_KEY';
+    throw err;
+  }
+
   const glossaryText =
     glossary.length > 0
       ? glossary
           .map((g) => `- "${g.chinese}" => "${g.vietnamese}" (${g.category})`)
           .join('\n')
-      : '(Chưa có từ điển riêng)';
+      : 'Không có bảng thuật ngữ riêng.';
 
-  const prompt = `Bạn là biên dịch viên chuyên nghiệp dịch phụ đề phim Trung Quốc / phim ngắn Douyin sang tiếng Việt tự nhiên, giàu cảm xúc, đúng ngữ cảnh đối thoại.
-
-Từ điển tên riêng & thuật ngữ bắt buộc giữ đúng:
+  const prompt = `Bạn là biên dịch viên phim Trung Quốc -> tiếng Việt chuyên nghiệp (phim ngắn Douyin tổng tài / cổ trang / phim bộ).
+Hãy dịch các câu thoại tiếng Trung sau sang tiếng Việt tự nhiên, súc tích, đúng ngữ cảnh phim.
+Quy tắc bảng thuật ngữ bắt buộc:
 ${glossaryText}
 
-Nhiệm vụ: Dịch từng câu thoại tiếng Trung trong mảng JSON sau sang tiếng Việt, giữ nguyên trường "index", đoán hợp lý người nói ("male", "female", hoặc "narrator") và tên ngắn nhân vật ("Nam chính", "Nữ chính", "Người dẫn chuyện", hoặc tên nhân vật nếu rõ).
-
-Trả về ĐÚNG 1 mảng JSON gồm các phần tử dạng:
-[{"index": 1, "vietnameseText": "...", "speaker": "male", "characterName": "Nam chính"}]
+Trả về đúng MỘT mảng JSON (không thêm text ngoài JSON), mỗi phần tử gồm:
+- "index": số nguyên khớp input
+- "vietnameseText": bản dịch tiếng Việt tự nhiên
+- "speaker": "male" hoặc "female" hoặc "narrator"
+- "characterName": tên vai ngắn gọn (ví dụ "Nam chính", "Nữ chính", "Dẫn chuyện")
 
 Danh sách câu cần dịch:
-${JSON.stringify(batch)}`;
+${JSON.stringify(cues.map((c) => ({ index: c.index, chineseText: c.chineseText })))}`;
 
   const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiKey)}`,
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
+      geminiKey
+    )}`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -644,113 +471,90 @@ ${JSON.stringify(batch)}`;
         contents: [{ parts: [{ text: prompt }] }],
         generationConfig: {
           responseMimeType: 'application/json',
-          temperature: 0.25,
+          temperature: 0.2,
         },
       }),
     }
   );
-
+  const bodyText = await res.text();
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Gemini API lỗi (${res.status}): ${errText.slice(0, 220)}`);
+    throw new Error(`Gemini API báo lỗi (HTTP ${res.status}): ${bodyText}`);
   }
-
-  const data = (await res.json()) as {
+  const data = JSON.parse(bodyText) as {
     candidates?: Array<{
       content?: { parts?: Array<{ text?: string }> };
     }>;
   };
-
-  const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-  const cleaned = rawText
+  const rawJson = data.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+  const cleaned = rawJson
     .replace(/^```json\s*/i, '')
     .replace(/^```\s*/i, '')
-    .replace(/```$/i, '')
+    .replace(/\s*```$/i, '')
     .trim();
-
-  const parsed = JSON.parse(cleaned) as Array<{
+  const translated = JSON.parse(cleaned) as Array<{
     index: number;
-    vietnameseText?: string;
+    vietnameseText: string;
     speaker?: string;
     characterName?: string;
   }>;
 
-  return parsed.map((item) => {
-    const sp =
-      item.speaker === 'female' || item.speaker === 'narrator' ? item.speaker : 'male';
-    return {
-      index: Number(item.index),
-      vietnameseText: cleanStr(item.vietnameseText),
-      speaker: sp,
-      characterName: cleanStr(item.characterName) || (sp === 'female' ? 'Nữ chính' : 'Nam chính'),
-    };
-  });
+  return translated.map((item) => ({
+    index: Number(item.index),
+    vietnameseText: String(item.vietnameseText || '').trim(),
+    speaker:
+      item.speaker === 'female' || item.speaker === 'narrator'
+        ? item.speaker
+        : 'male',
+    characterName: String(item.characterName || 'Nhân vật').trim(),
+  }));
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    const origin = request.headers.get('Origin');
     if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: getCorsHeaders(env, request) });
+      return new Response(null, { status: 204, headers: corsHeaders(origin, env) });
     }
 
     const url = new URL(request.url);
-    const pathname = url.pathname.replace(/\/+$/, '') || '/';
+    const path = url.pathname;
 
     try {
-      // 1. Health check
-      if (request.method === 'GET' && (pathname === '/' || pathname === '/api/health')) {
-        return jsonResponse(
+      if (path === '/api/health') {
+        return json(
           {
             ok: true,
             service: 'ai-movie-translator-api',
-            hasUrl: Boolean(cleanStr(env.SUPABASE_URL)),
-            hasAnon: Boolean(cleanStr(env.SUPABASE_ANON_KEY)),
-            hasService: Boolean(cleanStr(env.SUPABASE_SERVICE_ROLE_KEY)),
+            hasUrl: Boolean(env.SUPABASE_URL),
+            hasAnon: Boolean(env.SUPABASE_ANON_KEY),
+            hasService: Boolean(env.SUPABASE_SERVICE_ROLE_KEY),
             hasS3: Boolean(
-              cleanStr(env.S3_ENDPOINT) &&
-                cleanStr(env.S3_BUCKET) &&
-                cleanStr(env.S3_ACCESS_KEY_ID) &&
-                cleanStr(env.S3_SECRET_ACCESS_KEY)
+              env.S3_ENDPOINT &&
+                env.S3_BUCKET &&
+                env.S3_ACCESS_KEY_ID &&
+                env.S3_SECRET_ACCESS_KEY
             ),
-            hasGroq: Boolean(cleanStr(env.GROQ_API_KEY)),
-            hasGemini: Boolean(cleanStr(env.GEMINI_API_KEY)),
-            envKeys: Object.keys(env).sort(),
+            hasGroq: Boolean(env.GROQ_API_KEY),
+            hasGemini: Boolean(env.GEMINI_API_KEY),
+            hasGithubDispatch: Boolean(env.GITHUB_PAT),
           },
           200,
-          env,
-          request
+          origin,
+          env
         );
       }
 
-      // 2. Admin: Configure Backblaze B2 CORS
-      if (request.method === 'POST' && pathname === '/api/admin/configure-b2-cors') {
+      if (path === '/api/admin/configure-b2-cors' && request.method === 'POST') {
         const auth = await verifyUserAndProfile(request, env);
-        if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status, env, request);
-        if (auth.profile.role !== 'admin') {
-          return jsonResponse({ error: 'Chỉ Admin mới có quyền cấu hình CORS Backblaze B2.' }, 403, env, request);
+        if (auth.role !== 'admin') {
+          return json({ error: 'Chỉ Admin mới được cấu hình CORS.' }, 403, origin, env);
         }
-
-        const result = await configureB2CorsNativeOrS3(env);
-        if (!result.ok) {
-          return jsonResponse(
-            { error: result.message },
-            result.status >= 400 ? result.status : 500,
-            env,
-            request
-          );
-        }
-
-        return jsonResponse({ ok: true, message: result.message }, 200, env, request);
+        const message = await configureBackblazeCorsNative(env);
+        return json({ ok: true, message }, 200, origin, env);
       }
 
-      // 3. Presign upload URL to Backblaze B2
-      if (request.method === 'POST' && pathname === '/api/upload/presign') {
+      if (path === '/api/upload/presign' && request.method === 'POST') {
         const auth = await verifyUserAndProfile(request, env);
-        if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status, env, request);
-        if (auth.profile.status === 'restricted') {
-          return jsonResponse({ error: 'Tài khoản của bạn đang bị giới hạn quyền tải lên.' }, 403, env, request);
-        }
-
         const body = (await request.json()) as {
           projectId: string;
           episodeTitle: string;
@@ -758,534 +562,556 @@ export default {
           fileFormat: 'MP4' | 'MOV' | 'MKV';
           fileSizeBytes: number;
           durationSec: number;
-          sourceAspect: '9:16' | '16:9';
-          exportAspect: '9:16' | '16:9';
-          verticalFillMode: 'crop' | 'blur';
-          exportQuality: '720p' | '1080p';
-          outputMode: 'vietsub' | 'voiceover' | 'both';
-          subtitleStyle: Record<string, unknown>;
-          voiceoverConfig: Record<string, unknown>;
+          sourceAspect: string;
+          exportAspect: string;
+          verticalFillMode: string;
+          exportQuality: string;
+          outputMode: string;
+          subtitleStyle: unknown;
+          voiceoverConfig: unknown;
         };
-
-        const fileSize = Number(body.fileSizeBytes || 0);
-        const used = Number(auth.profile.storage_used_bytes || 0);
-        const limit = Number(auth.profile.storage_limit_bytes || 5_368_709_120);
-        if (fileSize > 0 && used + fileSize > limit) {
-          return jsonResponse({ error: 'Dung lượng lưu trữ của tài khoản đã đạt giới hạn.' }, 400, env, request);
-        }
 
         const jobId = crypto.randomUUID();
-        const safeFileName = (body.fileName || 'video.mp4').replace(/[^a-zA-Z0-9._-]/g, '_');
-        const storageKey = `inputs/${auth.userId}/${jobId}/${safeFileName}`;
-        const uploadUrl = await createPresignedS3Url(env, 'PUT', storageKey, 3600);
+        const safeFileName = (body.fileName || 'video.mp4').replace(
+          /[^a-zA-Z0-9._-]/g,
+          '_'
+        );
+        const storageKey = `uploads/${auth.userId}/${jobId}/${safeFileName}`;
+        const mimeType =
+          body.fileFormat === 'MOV'
+            ? 'video/quicktime'
+            : body.fileFormat === 'MKV'
+            ? 'video/x-matroska'
+            : 'video/mp4';
 
-        const jobPayload: Record<string, unknown> = {
-          id: jobId,
-          project_id: body.projectId,
-          owner_id: auth.userId,
-          episode_title: body.episodeTitle || safeFileName,
-          file_name: body.fileName || safeFileName,
-          file_format: body.fileFormat || 'MP4',
-          file_size_bytes: fileSize,
-          duration_sec: Math.round(Number(body.durationSec || 0)),
-          source_aspect: body.sourceAspect || '9:16',
-          export_aspect: body.exportAspect || 'original',
-          vertical_fill_mode: body.verticalFillMode || 'blur',
-          export_quality: body.exportQuality || '1080p',
-          output_mode: body.outputMode || 'both',
-          status: 'Uploading',
-          progress_percent: 2,
-          subtitle_style: body.subtitleStyle || {},
-          voiceover_config: body.voiceoverConfig || {},
-          source_type: 'upload',
-          input_storage_key: storageKey,
-        };
-
-        let insertRes = await supaRestFetch(env, auth.authHeader, '/rest/v1/episode_jobs', {
-          method: 'POST',
-          headers: { Prefer: 'return=representation' },
-          body: JSON.stringify(jobPayload),
-        });
-
-        if (!insertRes.ok) {
-          const err1 = await insertRes.text();
-          if (err1.includes('input_storage_key') || err1.includes('source_type')) {
-            delete jobPayload.input_storage_key;
-            delete jobPayload.source_type;
-            insertRes = await supaRestFetch(env, auth.authHeader, '/rest/v1/episode_jobs', {
-              method: 'POST',
-              headers: { Prefer: 'return=representation' },
-              body: JSON.stringify(jobPayload),
-            });
-          } else {
-            return jsonResponse(
-              { error: `Không lưu được tác vụ vào Supabase (${insertRes.status}): ${err1.slice(0, 200)}` },
-              400,
-              env,
-              request
-            );
-          }
-        }
+        const insertRes = await supaRestFetch(
+          env,
+          'episode_jobs',
+          {
+            method: 'POST',
+            headers: { Prefer: 'return=representation' },
+            body: JSON.stringify({
+              id: jobId,
+              project_id: body.projectId,
+              owner_id: auth.userId,
+              episode_title: body.episodeTitle,
+              file_name: body.fileName,
+              file_format: body.fileFormat || 'MP4',
+              file_size_bytes: body.fileSizeBytes || 0,
+              duration_sec: Math.round(body.durationSec || 0),
+              source_aspect: body.sourceAspect || '9:16',
+              export_aspect: body.exportAspect || 'original',
+              vertical_fill_mode: body.verticalFillMode || 'blur',
+              export_quality: body.exportQuality || '1080p',
+              output_mode: body.outputMode || 'both',
+              status: 'Uploading',
+              progress_percent: 5,
+              subtitle_style: body.subtitleStyle,
+              voiceover_config: body.voiceoverConfig,
+              source_type: 'upload',
+              input_storage_key: storageKey,
+            }),
+          },
+          auth.userAuthHeader
+        );
 
         if (!insertRes.ok) {
-          const err2 = await insertRes.text();
-          return jsonResponse(
-            { error: `Không lưu được tác vụ vào Supabase (${insertRes.status}): ${err2.slice(0, 200)}` },
-            400,
-            env,
-            request
-          );
+          const errTxt = await insertRes.text();
+          throw new Error(`Không tạo được tác vụ trên Supabase: ${errTxt}`);
         }
 
-        return jsonResponse({ jobId, uploadUrl, storageKey }, 200, env, request);
+        const uploadUrl = await presignS3Url(env, 'PUT', storageKey, 3600, mimeType);
+        return json({ jobId, uploadUrl, storageKey }, 200, origin, env);
       }
 
-      // 4. Mark upload complete
-      if (request.method === 'POST' && pathname === '/api/upload/complete') {
+      if (path === '/api/upload/complete' && request.method === 'POST') {
         const auth = await verifyUserAndProfile(request, env);
-        if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status, env, request);
-
-        const body = (await request.json()) as { jobId?: string };
-        if (!body.jobId) {
-          return jsonResponse({ error: 'Thiếu jobId.' }, 400, env, request);
-        }
-
-        const updateRes = await supaRestFetch(
+        const body = (await request.json()) as { jobId: string };
+        const updRes = await supaRestFetch(
           env,
-          auth.authHeader,
-          `/rest/v1/episode_jobs?id=eq.${encodeURIComponent(body.jobId)}&owner_id=eq.${encodeURIComponent(auth.userId)}`,
+          `episode_jobs?id=eq.${encodeURIComponent(body.jobId)}&owner_id=eq.${encodeURIComponent(
+            auth.userId
+          )}`,
           {
             method: 'PATCH',
             body: JSON.stringify({
               status: 'Pending',
-              progress_percent: 10,
+              progress_percent: 15,
               updated_at: new Date().toISOString(),
             }),
-          }
+          },
+          auth.userAuthHeader
         );
-
-        if (!updateRes.ok) {
-          const errText = await updateRes.text();
-          return jsonResponse(
-            { error: `Không cập nhật được trạng thái tác vụ (${updateRes.status}): ${errText.slice(0, 180)}` },
-            400,
-            env,
-            request
-          );
+        if (!updRes.ok) {
+          throw new Error('Không cập nhật được trạng thái hoàn tất upload.');
         }
-
-        return jsonResponse({ ok: true, jobId: body.jobId }, 200, env, request);
+        return json({ ok: true }, 200, origin, env);
       }
 
-      // 5. Protected download URL
-      if (request.method === 'POST' && pathname === '/api/jobs/download-url') {
+      if (path === '/api/jobs/download-url' && request.method === 'POST') {
         const auth = await verifyUserAndProfile(request, env);
-        if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status, env, request);
-
-        const body = (await request.json()) as { jobId?: string; target?: 'input' | 'output' };
-        if (!body.jobId) {
-          return jsonResponse({ error: 'Thiếu jobId.' }, 400, env, request);
-        }
-
+        const body = (await request.json()) as {
+          jobId: string;
+          target?: 'input' | 'output';
+        };
         const jobRes = await supaRestFetch(
           env,
-          auth.authHeader,
-          `/rest/v1/episode_jobs?id=eq.${encodeURIComponent(body.jobId)}&select=*&limit=1`,
-          { method: 'GET' }
+          `episode_jobs?id=eq.${encodeURIComponent(
+            body.jobId
+          )}&select=id,owner_id,input_storage_key,output_storage_key`,
+          { method: 'GET' },
+          auth.userAuthHeader
         );
-
-        if (!jobRes.ok) {
-          return jsonResponse({ error: 'Không tìm thấy thông tin tác vụ trên Supabase.' }, 404, env, request);
+        const rows = (await jobRes.json()) as Array<{
+          id: string;
+          owner_id: string;
+          input_storage_key?: string | null;
+          output_storage_key?: string | null;
+        }>;
+        const job = rows[0];
+        if (!job) {
+          return json({ error: 'Không tìm thấy tập phim.' }, 404, origin, env);
+        }
+        if (job.owner_id !== auth.userId && auth.role !== 'admin') {
+          return json({ error: 'Không có quyền truy cập file này.' }, 403, origin, env);
         }
 
-        const jobs = (await jobRes.json()) as Array<Record<string, unknown>>;
-        if (jobs.length === 0) {
-          return jsonResponse({ error: 'Không tìm thấy tác vụ.' }, 404, env, request);
-        }
-
-        const job = jobs[0];
-        if (job.owner_id !== auth.userId && auth.profile.role !== 'admin') {
-          return jsonResponse({ error: 'Bạn không có quyền tải video này.' }, 403, env, request);
-        }
-
-        const target = body.target === 'input' ? 'input' : 'output';
-        const storageKey =
-          target === 'input'
-            ? cleanStr(job.input_storage_key)
-            : cleanStr(job.output_storage_key);
-
-        if (!storageKey) {
-          return jsonResponse(
+        const key =
+          body.target === 'input'
+            ? job.input_storage_key
+            : job.output_storage_key || job.input_storage_key;
+        if (!key) {
+          return json(
             {
               error:
-                target === 'input'
-                  ? 'Tác vụ này chưa có file video gốc trên kho Backblaze B2.'
-                  : 'Video đầu ra chưa được render xong.',
+                body.target === 'input'
+                  ? 'Tập phim chưa có video gốc trên Backblaze B2.'
+                  : 'Video MP4 thành phẩm chưa được xuất. Hãy bấm nút Xuất MP4 trước.',
             },
             404,
-            env,
-            request
+            origin,
+            env
           );
         }
-
-        const downloadUrl = await createPresignedS3Url(env, 'GET', storageKey, 3600);
-        return jsonResponse({ downloadUrl }, 200, env, request);
+        const downloadUrl = await presignS3Url(env, 'GET', key, 3600);
+        return json({ downloadUrl }, 200, origin, env);
       }
 
-      // 6. Inspect Douyin link
-      if (request.method === 'POST' && pathname === '/api/douyin/inspect') {
-        const auth = await verifyUserAndProfile(request, env);
-        if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status, env, request);
-
-        const body = (await request.json()) as { douyinUrl?: string };
-        if (!body.douyinUrl) {
-          return jsonResponse({ error: 'Vui lòng nhập link Douyin.' }, 400, env, request);
-        }
-
-        const info = await resolveDouyinUrl(body.douyinUrl);
-        return jsonResponse(info, 200, env, request);
+      if (path === '/api/douyin/inspect' && request.method === 'POST') {
+        await verifyUserAndProfile(request, env);
+        const body = (await request.json()) as { douyinUrl: string };
+        const info = normalizeDouyinUrl(body.douyinUrl || '');
+        return json(
+          {
+            ...info,
+            note: 'Link hợp lệ. Khi đưa vào hàng đợi và chạy Render Worker, máy chủ đám mây sẽ dùng yt-dlp tải video Douyin, dịch AI và xuất MP4.',
+          },
+          200,
+          origin,
+          env
+        );
       }
 
-      // 7. Import Douyin link & queue job in Supabase
-      if (request.method === 'POST' && pathname === '/api/import/douyin') {
+      if (path === '/api/import/douyin' && request.method === 'POST') {
         const auth = await verifyUserAndProfile(request, env);
-        if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status, env, request);
-        if (auth.profile.status === 'restricted') {
-          return jsonResponse({ error: 'Tài khoản của bạn đang bị giới hạn.' }, 403, env, request);
-        }
-
         const body = (await request.json()) as {
           projectId: string;
           episodeTitle: string;
           douyinUrl: string;
           durationSec?: number;
-          exportAspect: 'original' | '9:16' | '16:9';
-          verticalFillMode: 'crop' | 'blur';
-          exportQuality: '720p' | '1080p';
-          outputMode: 'vietsub' | 'voiceover' | 'both';
-          subtitleStyle: Record<string, unknown>;
-          voiceoverConfig: Record<string, unknown>;
+          exportAspect: string;
+          verticalFillMode: string;
+          exportQuality: string;
+          outputMode: string;
+          subtitleStyle: unknown;
+          voiceoverConfig: unknown;
         };
 
-        if (!body.projectId || !body.douyinUrl) {
-          return jsonResponse({ error: 'Thiếu dự án hoặc link Douyin.' }, 400, env, request);
-        }
-
-        const info = await resolveDouyinUrl(body.douyinUrl);
+        const info = normalizeDouyinUrl(body.douyinUrl || '');
         const jobId = crypto.randomUUID();
-        const fileName = info.videoId ? `douyin_${info.videoId}.mp4` : 'douyin_video.mp4';
+        const fileName = `douyin_${info.videoId || Date.now()}.mp4`;
 
-        const jobPayload: Record<string, unknown> = {
-          id: jobId,
-          project_id: body.projectId,
-          owner_id: auth.userId,
-          episode_title: body.episodeTitle || info.title || `Douyin ${info.videoId || 'Video'}`,
-          file_name: fileName,
-          file_format: 'MP4',
-          file_size_bytes: 0,
-          duration_sec: Math.round(Number(body.durationSec || 60)),
-          source_aspect: '9:16',
-          export_aspect: body.exportAspect || 'original',
-          vertical_fill_mode: body.verticalFillMode || 'blur',
-          export_quality: body.exportQuality || '1080p',
-          output_mode: body.outputMode || 'both',
-          status: 'Pending',
-          progress_percent: 5,
-          subtitle_style: body.subtitleStyle || {},
-          voiceover_config: body.voiceoverConfig || {},
-          source_type: 'douyin_url',
-          source_url: info.canonicalUrl,
-        };
-
-        const insertRes = await supaRestFetch(env, auth.authHeader, '/rest/v1/episode_jobs', {
-          method: 'POST',
-          headers: { Prefer: 'return=representation' },
-          body: JSON.stringify(jobPayload),
-        });
+        const insertRes = await supaRestFetch(
+          env,
+          'episode_jobs',
+          {
+            method: 'POST',
+            headers: { Prefer: 'return=representation' },
+            body: JSON.stringify({
+              id: jobId,
+              project_id: body.projectId,
+              owner_id: auth.userId,
+              episode_title: body.episodeTitle,
+              file_name: fileName,
+              file_format: 'MP4',
+              file_size_bytes: 0,
+              duration_sec: Math.round(body.durationSec || 60),
+              source_aspect: '9:16',
+              export_aspect: body.exportAspect || '9:16',
+              vertical_fill_mode: body.verticalFillMode || 'blur',
+              export_quality: body.exportQuality || '1080p',
+              output_mode: body.outputMode || 'both',
+              status: 'Pending',
+              progress_percent: 10,
+              subtitle_style: body.subtitleStyle,
+              voiceover_config: body.voiceoverConfig,
+              source_type: 'douyin_url',
+              source_url: info.canonicalUrl,
+            }),
+          },
+          auth.userAuthHeader
+        );
 
         if (!insertRes.ok) {
-          const errText = await insertRes.text();
-          return jsonResponse(
-            { error: `Không lưu được link Douyin vào Supabase (${insertRes.status}): ${errText.slice(0, 220)}` },
-            400,
-            env,
-            request
-          );
+          const errTxt = await insertRes.text();
+          throw new Error(`Không lưu được link Douyin lên Supabase: ${errTxt}`);
         }
 
-        return jsonResponse(
+        return json(
           {
             jobId,
             canonicalUrl: info.canonicalUrl,
             videoId: info.videoId,
             fileName,
             downloadedToStorage: false,
-            note: 'Đã lưu link Douyin vào hàng đợi Supabase.',
+            note: 'Đã lưu link Douyin vào hàng đợi. Hãy bấm "Xuất MP4" ở danh sách tập phim để Cloud Worker tải video và dịch tự động.',
           },
           200,
-          env,
-          request
+          origin,
+          env
         );
       }
 
-      // 8. AI Stage 5: Transcribe Chinese audio via Groq Whisper (whisper-large-v3-turbo)
-      if (request.method === 'POST' && pathname === '/api/ai/transcribe') {
+      if (path === '/api/ai/transcribe' && request.method === 'POST') {
         const auth = await verifyUserAndProfile(request, env);
-        if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status, env, request);
-
-        const groqKey = cleanStr(env.GROQ_API_KEY);
-        if (!groqKey) {
-          return jsonResponse(
-            {
-              error: 'Worker chưa có biến GROQ_API_KEY trên Cloudflare. Hãy thêm GROQ_API_KEY miễn phí từ console.groq.com.',
-              code: 'MISSING_AI_KEY',
-            },
-            503,
-            env,
-            request
-          );
-        }
-
         const contentType = request.headers.get('Content-Type') || '';
-        const groqForm = new FormData();
-        groqForm.append('model', 'whisper-large-v3-turbo');
-        groqForm.append('language', 'zh');
-        groqForm.append('response_format', 'verbose_json');
-        groqForm.append('timestamp_granularities[]', 'segment');
 
         let jobId = '';
         let offsetSec = 0;
+        let audioBlob: Blob;
+        let fileName = 'audio.wav';
 
         if (contentType.includes('multipart/form-data')) {
-          const inForm = await request.formData();
-          const audioField = inForm.get('audio');
-          jobId = cleanStr(inForm.get('jobId'));
-          offsetSec = Number(inForm.get('offsetSec') || 0) || 0;
-
-          if (!audioField || typeof audioField === 'string') {
-            return jsonResponse({ error: 'Thiếu dữ liệu âm thanh (audio).' }, 400, env, request);
+          const form = await request.formData();
+          const fileEntry = form.get('audio');
+          jobId = String(form.get('jobId') || '');
+          offsetSec = Number(form.get('offsetSec') || 0);
+          if (!(fileEntry instanceof Blob)) {
+            return json({ error: 'Thiếu file âm thanh để nhận diện.' }, 400, origin, env);
           }
-          groqForm.append('file', audioField, audioField.name || 'audio.wav');
+          audioBlob = fileEntry;
+          fileName = (fileEntry as File).name || 'chunk.wav';
         } else {
-          const body = (await request.json()) as { jobId?: string };
-          jobId = cleanStr(body.jobId);
-          if (!jobId) {
-            return jsonResponse({ error: 'Thiếu jobId.' }, 400, env, request);
-          }
-
+          const body = (await request.json()) as { jobId: string };
+          jobId = body.jobId;
           const jobRes = await supaRestFetch(
             env,
-            auth.authHeader,
-            `/rest/v1/episode_jobs?id=eq.${encodeURIComponent(jobId)}&select=*&limit=1`,
-            { method: 'GET' }
+            `episode_jobs?id=eq.${encodeURIComponent(
+              jobId
+            )}&select=id,owner_id,input_storage_key,file_name`,
+            { method: 'GET' },
+            auth.userAuthHeader
           );
-          const jobs = jobRes.ok ? ((await jobRes.json()) as Array<Record<string, unknown>>) : [];
-          if (jobs.length === 0) {
-            return jsonResponse({ error: 'Không tìm thấy tác vụ trên Supabase.' }, 404, env, request);
+          const rows = (await jobRes.json()) as Array<{
+            id: string;
+            owner_id: string;
+            input_storage_key?: string | null;
+            file_name: string;
+          }>;
+          const job = rows[0];
+          if (!job || (job.owner_id !== auth.userId && auth.role !== 'admin')) {
+            return json({ error: 'Không tìm thấy hoặc không có quyền truy cập.' }, 404, origin, env);
           }
-          const job = jobs[0];
-          const storageKey = cleanStr(job.input_storage_key);
-          if (!storageKey) {
-            return jsonResponse({ error: 'Tác vụ này chưa có file video trên Backblaze B2.' }, 400, env, request);
+          if (!job.input_storage_key) {
+            return json(
+              { error: 'Video chưa có trên Backblaze B2. Hãy bấm "Chọn video để AI tách & dịch" từ máy hoặc chạy Cloud Render.' },
+              400,
+              origin,
+              env
+            );
           }
-          const presignedGet = await createPresignedS3Url(env, 'GET', storageKey, 600);
-          groqForm.append('url', presignedGet);
+          const getUrl = await presignS3Url(env, 'GET', job.input_storage_key, 900);
+          const fileRes = await fetch(getUrl);
+          if (!fileRes.ok) {
+            throw new Error(`Không tải được video từ Backblaze B2 (HTTP ${fileRes.status}).`);
+          }
+          audioBlob = await fileRes.blob();
+          if (audioBlob.size > 24 * 1024 * 1024) {
+            return json(
+              { error: 'Video trên B2 lớn hơn 24MB, vui lòng dùng nút "Chọn video để AI tách & dịch" từ máy hoặc bấm Xuất MP4 để Cloud Worker tự tách.' },
+              400,
+              origin,
+              env
+            );
+          }
+          fileName = job.file_name || 'video.mp4';
         }
-
-        const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${groqKey}`,
-          },
-          body: groqForm,
-        });
-
-        if (!groqRes.ok) {
-          const errText = await groqRes.text();
-          return jsonResponse(
-            { error: `Groq Whisper lỗi (${groqRes.status}): ${errText.slice(0, 220)}` },
-            groqRes.status >= 400 ? groqRes.status : 500,
-            env,
-            request
-          );
-        }
-
-        const groqData = (await groqRes.json()) as {
-          text?: string;
-          segments?: Array<{ start?: number; end?: number; text?: string }>;
-        };
-
-        const rawSegments = Array.isArray(groqData.segments) ? groqData.segments : [];
-        const segments = rawSegments
-          .map((s) => ({
-            startSec: Number(((s.start || 0) + offsetSec).toFixed(2)),
-            endSec: Number(((s.end || (s.start || 0) + 2) + offsetSec).toFixed(2)),
-            chineseText: cleanStr(s.text),
-          }))
-          .filter((s) => s.chineseText.length > 0);
 
         if (jobId) {
           await supaRestFetch(
             env,
-            auth.authHeader,
-            `/rest/v1/episode_jobs?id=eq.${encodeURIComponent(jobId)}`,
+            `episode_jobs?id=eq.${encodeURIComponent(jobId)}`,
             {
               method: 'PATCH',
               body: JSON.stringify({
-                status: 'Translating',
-                progress_percent: 55,
+                status: 'Transcribing',
+                progress_percent: 45,
                 updated_at: new Date().toISOString(),
               }),
-            }
+            },
+            auth.userAuthHeader
           );
         }
 
-        return jsonResponse({ segments }, 200, env, request);
+        const segments = await callGroqWhisper(env, audioBlob, fileName, offsetSec);
+        return json({ segments }, 200, origin, env);
       }
 
-      // 9. AI Stage 6: Translate Chinese cues -> Vietnamese via Gemini + save subtitle_cues
-      if (request.method === 'POST' && pathname === '/api/ai/translate') {
+      if (path === '/api/ai/translate' && request.method === 'POST') {
         const auth = await verifyUserAndProfile(request, env);
-        if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status, env, request);
-
-        const geminiKey = cleanStr(env.GEMINI_API_KEY);
-        if (!geminiKey) {
-          return jsonResponse(
-            {
-              error: 'Worker chưa có biến GEMINI_API_KEY trên Cloudflare. Hãy thêm GEMINI_API_KEY miễn phí từ aistudio.google.com/apikey.',
-              code: 'MISSING_AI_KEY',
-            },
-            503,
-            env,
-            request
-          );
-        }
-
         const body = (await request.json()) as {
-          jobId?: string;
-          projectId?: string;
-          cues?: RawCueInput[];
+          jobId: string;
+          projectId: string;
+          cues: Array<{ startSec: number; endSec: number; chineseText: string }>;
           glossary?: Array<{ chinese: string; vietnamese: string; category: string }>;
         };
 
-        const inputCues = Array.isArray(body.cues) ? body.cues : [];
-        if (inputCues.length === 0) {
-          return jsonResponse({ error: 'Không có câu thoại nào để dịch.' }, 400, env, request);
+        const jobRes = await supaRestFetch(
+          env,
+          `episode_jobs?id=eq.${encodeURIComponent(body.jobId)}&select=id,owner_id`,
+          { method: 'GET' },
+          auth.userAuthHeader
+        );
+        const jobRows = (await jobRes.json()) as Array<{ id: string; owner_id: string }>;
+        const job = jobRows[0];
+        if (!job || (job.owner_id !== auth.userId && auth.role !== 'admin')) {
+          return json({ error: 'Không có quyền dịch tập phim này.' }, 403, origin, env);
         }
 
-        let glossary = Array.isArray(body.glossary) ? body.glossary : [];
-        if (glossary.length === 0 && body.projectId) {
-          const glossRes = await supaRestFetch(
-            env,
-            auth.authHeader,
-            `/rest/v1/glossary_terms?project_id=eq.${encodeURIComponent(body.projectId)}&select=chinese_term,vietnamese_term,category`,
-            { method: 'GET' }
-          );
-          if (glossRes.ok) {
-            const rows = (await glossRes.json()) as Array<{
-              chinese_term: string;
-              vietnamese_term: string;
-              category: string;
-            }>;
-            glossary = rows.map((r) => ({
-              chinese: r.chinese_term,
-              vietnamese: r.vietnamese_term,
-              category: r.category,
-            }));
-          }
-        }
+        await supaRestFetch(
+          env,
+          `episode_jobs?id=eq.${encodeURIComponent(body.jobId)}`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({
+              status: 'Translating',
+              progress_percent: 70,
+              updated_at: new Date().toISOString(),
+            }),
+          },
+          auth.userAuthHeader
+        );
 
-        const indexed = inputCues.map((c, i) => ({
-          index: i + 1,
-          startSec: Number(c.startSec || 0),
-          endSec: Math.max(Number(c.startSec || 0) + 0.5, Number(c.endSec || 0)),
-          chineseText: cleanStr(c.chineseText),
+        const indexedInput = body.cues.map((c, idx) => ({
+          index: idx + 1,
+          startSec: Number(c.startSec),
+          endSec: Number(c.endSec),
+          chineseText: c.chineseText,
         }));
 
         const translatedMap = new Map<
           number,
-          { vietnameseText: string; speaker: 'male' | 'female' | 'narrator'; characterName: string }
+          {
+            vietnameseText: string;
+            speaker: 'male' | 'female' | 'narrator';
+            characterName: string;
+          }
         >();
 
         const BATCH_SIZE = 35;
-        for (let i = 0; i < indexed.length; i += BATCH_SIZE) {
-          const slice = indexed.slice(i, i + BATCH_SIZE).map((c) => ({
-            index: c.index,
-            chineseText: c.chineseText,
-          }));
-          const batchResult = await translateBatchWithGemini(geminiKey, slice, glossary);
-          for (const item of batchResult) {
-            translatedMap.set(item.index, {
-              vietnameseText: item.vietnameseText,
-              speaker: item.speaker,
-              characterName: item.characterName,
-            });
+        for (let i = 0; i < indexedInput.length; i += BATCH_SIZE) {
+          const batch = indexedInput.slice(i, i + BATCH_SIZE);
+          const batchOut = await callGeminiTranslateBatch(
+            env,
+            batch,
+            body.glossary || []
+          );
+          for (const row of batchOut) {
+            translatedMap.set(row.index, row);
           }
         }
 
-        const finalCues = indexed.map((c) => {
-          const tr = translatedMap.get(c.index);
+        const finalCues = indexedInput.map((item) => {
+          const t = translatedMap.get(item.index);
           return {
             id: crypto.randomUUID(),
-            index: c.index,
-            startSec: c.startSec,
-            endSec: c.endSec,
-            chineseText: c.chineseText,
-            vietnameseText: tr?.vietnameseText || c.chineseText,
-            speaker: tr?.speaker || ('male' as const),
-            characterName: tr?.characterName || 'Nhân vật',
+            index: item.index,
+            startSec: item.startSec,
+            endSec: item.endSec,
+            chineseText: item.chineseText,
+            vietnameseText: t?.vietnameseText || item.chineseText,
+            speaker: t?.speaker || 'male',
+            characterName: t?.characterName || 'Nhân vật',
           };
         });
 
-        const jobId = cleanStr(body.jobId);
-        if (jobId) {
+        await supaRestFetch(
+          env,
+          `subtitle_cues?job_id=eq.${encodeURIComponent(body.jobId)}`,
+          { method: 'DELETE' },
+          auth.userAuthHeader
+        );
+
+        if (finalCues.length > 0) {
           await supaRestFetch(
             env,
-            auth.authHeader,
-            `/rest/v1/subtitle_cues?job_id=eq.${encodeURIComponent(jobId)}`,
-            { method: 'DELETE' }
-          );
-
-          await supaRestFetch(env, auth.authHeader, '/rest/v1/subtitle_cues', {
-            method: 'POST',
-            body: JSON.stringify(
-              finalCues.map((c) => ({
-                id: c.id,
-                job_id: jobId,
-                owner_id: auth.userId,
-                cue_index: c.index,
-                start_sec: c.startSec,
-                end_sec: c.endSec,
-                chinese_text: c.chineseText,
-                vietnamese_text: c.vietnameseText,
-                speaker: c.speaker,
-                character_name: c.characterName,
-              }))
-            ),
-          });
-
-          await supaRestFetch(
-            env,
-            auth.authHeader,
-            `/rest/v1/episode_jobs?id=eq.${encodeURIComponent(jobId)}`,
+            'subtitle_cues',
             {
-              method: 'PATCH',
-              body: JSON.stringify({
-                status: 'Completed',
-                progress_percent: 100,
-                updated_at: new Date().toISOString(),
-              }),
-            }
+              method: 'POST',
+              body: JSON.stringify(
+                finalCues.map((c) => ({
+                  job_id: body.jobId,
+                  owner_id: job.owner_id,
+                  cue_index: c.index,
+                  start_sec: c.startSec,
+                  end_sec: c.endSec,
+                  chinese_text: c.chineseText,
+                  vietnamese_text: c.vietnameseText,
+                  speaker: c.speaker,
+                  character_name: c.characterName,
+                }))
+              ),
+            },
+            auth.userAuthHeader
           );
         }
 
-        return jsonResponse({ cues: finalCues, status: 'Completed' }, 200, env, request);
+        await supaRestFetch(
+          env,
+          `episode_jobs?id=eq.${encodeURIComponent(body.jobId)}`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({
+              status: 'Completed',
+              progress_percent: 100,
+              error_message: null,
+              updated_at: new Date().toISOString(),
+            }),
+          },
+          auth.userAuthHeader
+        );
+
+        return json({ cues: finalCues, status: 'Completed' }, 200, origin, env);
       }
 
-      return jsonResponse({ error: `Không tìm thấy đường dẫn ${pathname}` }, 404, env, request);
+      if (path === '/api/jobs/render' && request.method === 'POST') {
+        const auth = await verifyUserAndProfile(request, env);
+        const body = (await request.json()) as { jobId: string };
+        const jobRes = await supaRestFetch(
+          env,
+          `episode_jobs?id=eq.${encodeURIComponent(
+            body.jobId
+          )}&select=id,owner_id,input_storage_key,source_url`,
+          { method: 'GET' },
+          auth.userAuthHeader
+        );
+        const rows = (await jobRes.json()) as Array<{
+          id: string;
+          owner_id: string;
+          input_storage_key?: string | null;
+          source_url?: string | null;
+        }>;
+        const job = rows[0];
+        if (!job) {
+          return json({ error: 'Không tìm thấy tập phim.' }, 404, origin, env);
+        }
+        if (job.owner_id !== auth.userId && auth.role !== 'admin') {
+          return json({ error: 'Không có quyền xuất MP4 cho tập phim này.' }, 403, origin, env);
+        }
+        if (!job.input_storage_key && !job.source_url) {
+          return json(
+            { error: 'Tập phim chưa có file video gốc trên Backblaze B2 hoặc link Douyin.' },
+            400,
+            origin,
+            env
+          );
+        }
+
+        await supaRestFetch(
+          env,
+          `episode_jobs?id=eq.${encodeURIComponent(job.id)}`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({
+              status: 'Rendering',
+              progress_percent: 20,
+              error_message: null,
+              updated_at: new Date().toISOString(),
+            }),
+          },
+          auth.userAuthHeader
+        );
+
+        const pat = env.GITHUB_PAT?.trim();
+        const repo = env.GITHUB_REPO?.trim() || 'sondh0105/ai-movie-translator';
+        if (pat) {
+          const ghRes = await fetch(
+            `https://api.github.com/repos/${repo}/actions/workflows/render-worker.yml/dispatches`,
+            {
+              method: 'POST',
+              headers: {
+                Accept: 'application/vnd.github+json',
+                Authorization: `Bearer ${pat}`,
+                'User-Agent': 'Cloudflare-Worker/1.0',
+                'X-GitHub-Api-Version': '2022-11-28',
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                ref: 'main',
+                inputs: { job_id: job.id },
+              }),
+            }
+          );
+
+          if (!ghRes.ok) {
+            const errTxt = await ghRes.text();
+            return json(
+              {
+                ok: true,
+                dispatched: false,
+                message: `Đã chuyển sang hàng đợi Xuất MP4, nhưng GitHub PAT báo lỗi HTTP ${ghRes.status} (${errTxt}). Bạn vẫn có thể vào GitHub → Actions → AI Movie Render Worker → Run workflow để render ngay.`,
+              },
+              200,
+              origin,
+              env
+            );
+          }
+
+          return json(
+            {
+              ok: true,
+              dispatched: true,
+              message:
+                'Đã tự động gửi lệnh tới Cloud Render Worker (Edge-TTS + FFmpeg). Vui lòng đợi 1–3 phút, web sẽ tự cập nhật nút Tải MP4 thành phẩm!',
+            },
+            200,
+            origin,
+            env
+          );
+        }
+
+        return json(
+          {
+            ok: true,
+            dispatched: false,
+            message:
+              'Đã đưa tác vụ vào hàng đợi Xuất MP4. Hãy mở GitHub → tab Actions → AI Movie Render Worker → bấm Run workflow để máy chủ render file MP4.',
+          },
+          200,
+          origin,
+          env
+        );
+      }
+
+      return json({ error: 'Endpoint không tồn tại.' }, 404, origin, env);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Lỗi không xác định trên Worker.';
-      return jsonResponse({ error: msg }, 500, env, request);
+      const message =
+        err instanceof Error ? err.message : 'Lỗi không xác định trên Worker.';
+      const code =
+        typeof err === 'object' && err && 'code' in err
+          ? (err as { code?: string }).code
+          : undefined;
+      return json({ error: message, code }, 400, origin, env);
     }
   },
 };
