@@ -145,9 +145,24 @@ export default function App() {
         setUsers(data.allUsers);
         setCurrentUserId(data.profile.id);
         setProjects(data.projects);
-        setJobs(data.jobs);
-        if (data.projects[0]) setSelectedProjectId(data.projects[0].id);
-        if (data.jobs[0]) setSelectedJobId(data.jobs[0].id);
+        setJobs((prevJobs) =>
+          data.jobs.map((nextJob) => {
+            const existing = prevJobs.find((j) => j.id === nextJob.id);
+            return existing?.localVideoUrl
+              ? { ...nextJob, localVideoUrl: existing.localVideoUrl }
+              : nextJob;
+          })
+        );
+        if (data.projects.length > 0) {
+          setSelectedProjectId((prev) =>
+            data.projects.some((p) => p.id === prev) ? prev : data.projects[0].id
+          );
+        }
+        if (data.jobs.length > 0) {
+          setSelectedJobId((prev) =>
+            data.jobs.some((j) => j.id === prev) ? prev : data.jobs[0].id
+          );
+        }
       } else if (fallbackEmail) {
         const sessionUser: DemoUser = {
           ...GUEST_USER,
@@ -203,6 +218,20 @@ export default function App() {
       listener.subscription.unsubscribe();
     };
   }, [loadSupabaseData]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabaseUserId) return;
+    const hasActiveJob = jobs.some((j) =>
+      ['Uploading', 'Transcribing', 'Translating', 'Generating Voice', 'Rendering'].includes(
+        j.status
+      )
+    );
+    if (!hasActiveJob) return;
+    const timer = window.setInterval(() => {
+      void loadSupabaseData(supabaseUserId);
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [jobs, supabaseUserId, loadSupabaseData]);
 
   useEffect(() => {
     if (isSupabaseConfigured) return;
@@ -390,6 +419,30 @@ export default function App() {
     if (isSupabaseConfigured && supabaseUserId) {
       void dbUpdateJobCues(jobId, supabaseUserId, cues);
     }
+  };
+
+  const handleApplyAiCues = (jobId: string, cues: SubtitleCue[]) => {
+    setJobs((prev) =>
+      prev.map((j) =>
+        j.id === jobId
+          ? {
+              ...j,
+              cues,
+              status: 'Completed',
+              progressPercent: 100,
+              updatedAt: 'Vừa xong',
+            }
+          : j
+      )
+    );
+  };
+
+  const handleJobStatusChanged = (jobId: string, status: EpisodeJob['status']) => {
+    setJobs((prev) =>
+      prev.map((j) =>
+        j.id === jobId ? { ...j, status, updatedAt: 'Vừa xong' } : j
+      )
+    );
   };
 
   const handleUpdateStyle = (jobId: string, subtitleStyle: SubtitleStyleConfig) => {
@@ -636,6 +689,8 @@ export default function App() {
               selectedJobId={selectedJobId}
               onSelectJob={setSelectedJobId}
               onUpdateCues={handleUpdateCues}
+              onApplyAiCues={handleApplyAiCues}
+              onJobStatusChanged={handleJobStatusChanged}
               onUpdateStyle={handleUpdateStyle}
               onUpdateExportSettings={handleUpdateExportSettings}
             />
@@ -648,6 +703,7 @@ export default function App() {
               onSelectJob={setSelectedJobId}
               onUpdateCues={handleUpdateCues}
               onUpdateVoiceConfig={handleUpdateVoiceConfig}
+              onJobStatusChanged={handleJobStatusChanged}
             />
           )}
 
@@ -658,6 +714,12 @@ export default function App() {
               projects={projects}
               onOpenSubtitleEditor={handleOpenSubtitleEditor}
               onRetryJob={handleRetryJob}
+              onRefreshJobs={
+                supabaseUserId
+                  ? () => void loadSupabaseData(supabaseUserId)
+                  : undefined
+              }
+              onJobStatusChanged={handleJobStatusChanged}
             />
           )}
 

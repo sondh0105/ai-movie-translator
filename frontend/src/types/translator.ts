@@ -104,6 +104,7 @@ export interface EpisodeJob {
   localVideoUrl?: string;
   sourceType?: SourceType;
   sourceUrl?: string;
+  outputStorageKey?: string;
   cues: SubtitleCue[];
   subtitleStyle: SubtitleStyleConfig;
   voiceoverConfig: VoiceoverMixConfig;

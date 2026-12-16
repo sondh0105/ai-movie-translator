@@ -6,7 +6,9 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Sparkles,
   Trash2,
+  Video,
 } from 'lucide-react';
 import {
   formatDuration,
@@ -15,6 +17,16 @@ import {
   downloadTextFile,
   SUBTITLE_PRESETS,
 } from '../../data/demoData';
+import { extractAudioChunksFromFile } from '../../services/audioExtractor';
+import {
+  getProtectedDownloadUrl,
+  isBackendConfigured,
+  requestRenderJob,
+  transcribeAudioChunk,
+  TranscribedSegment,
+  transcribeJobFromStorage,
+  translateJobSubtitles,
+} from '../../services/backendApi';
 import {
   EpisodeJob,
   ExportAspect,
@@ -29,6 +41,8 @@ interface SubtitleEditorViewProps {
   selectedJobId: string;
   onSelectJob: (jobId: string) => void;
   onUpdateCues: (jobId: string, cues: SubtitleCue[]) => void;
+  onApplyAiCues?: (jobId: string, cues: SubtitleCue[]) => void;
+  onJobStatusChanged?: (jobId: string, status: EpisodeJob['status']) => void;
   onUpdateStyle: (jobId: string, style: SubtitleStyleConfig) => void;
   onUpdateExportSettings: (
     jobId: string,
@@ -43,6 +57,8 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
   selectedJobId,
   onSelectJob,
   onUpdateCues,
+  onApplyAiCues,
+  onJobStatusChanged,
   onUpdateStyle,
   onUpdateExportSettings,
 }) => {
@@ -50,23 +66,33 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
   const project = projects.find((p) => p.id === job?.projectId);
 
   const videoRef = useRef<HTMLVideoElement>(null);
+  const localAudioInputRef = useRef<HTMLInputElement>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(1.2);
   const [rightTab, setRightTab] = useState<'cues' | 'style'>('cues');
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [remoteVideoUrl, setRemoteVideoUrl] = useState<string | null>(null);
+  const [loadingRemoteVideo, setLoadingRemoteVideo] = useState(false);
+  const [renderingMp4, setRenderingMp4] = useState(false);
+  const [aiBusyMsg, setAiBusyMsg] = useState<string | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
 
   const maxCueEnd = job
     ? Math.max(25, ...job.cues.map((c) => c.endSec + 1))
     : 25;
 
+  const activeVideoUrl = job?.localVideoUrl || remoteVideoUrl;
+
   useEffect(() => {
     setIsPlaying(false);
     setCurrentTime(job?.cues[0]?.startSec ?? 0);
     setExportNotice(null);
+    setRemoteVideoUrl(null);
+    setAiError(null);
   }, [job?.id]);
 
   useEffect(() => {
-    if (!isPlaying || job?.localVideoUrl) return;
+    if (!isPlaying || activeVideoUrl) return;
     const timer = window.setInterval(() => {
       setCurrentTime((prev) => {
         if (prev >= maxCueEnd) {
@@ -77,7 +103,7 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
       });
     }, 200);
     return () => window.clearInterval(timer);
-  }, [isPlaying, job?.localVideoUrl, maxCueEnd]);
+  }, [isPlaying, activeVideoUrl, maxCueEnd]);
 
   if (!job) {
     return (
@@ -92,7 +118,7 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
   );
 
   const togglePlay = () => {
-    if (job.localVideoUrl && videoRef.current) {
+    if (activeVideoUrl && videoRef.current) {
       if (videoRef.current.paused) {
         void videoRef.current.play();
         setIsPlaying(true);
@@ -107,8 +133,155 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
 
   const seekTo = (sec: number) => {
     setCurrentTime(sec);
-    if (job.localVideoUrl && videoRef.current) {
+    if (activeVideoUrl && videoRef.current) {
       videoRef.current.currentTime = sec;
+    }
+  };
+
+  const handleLoadRemoteVideo = async () => {
+    setAiError(null);
+    setLoadingRemoteVideo(true);
+    try {
+      const signedUrl = await getProtectedDownloadUrl(job.id, 'input');
+      setRemoteVideoUrl(signedUrl);
+      setExportNotice('Đã tải luồng phát video gốc từ Backblaze B2.');
+    } catch (err) {
+      setAiError(
+        err instanceof Error
+          ? err.message
+          : 'Không lấy được video gốc từ Backblaze B2.'
+      );
+    } finally {
+      setLoadingRemoteVideo(false);
+    }
+  };
+
+  const handleAiTranslateExistingCues = async () => {
+    if (job.cues.length === 0) return;
+    setAiError(null);
+    setExportNotice(null);
+    setAiBusyMsg(`AI Gemini đang dịch ${job.cues.length} câu thoại sang tiếng Việt...`);
+    try {
+      const res = await translateJobSubtitles({
+        jobId: job.id,
+        projectId: job.projectId,
+        cues: job.cues.map((c) => ({
+          startSec: c.startSec,
+          endSec: c.endSec,
+          chineseText: c.chineseText || c.vietnameseText,
+        })),
+        glossary: (project?.glossary ?? []).map((g) => ({
+          chinese: g.chinese,
+          vietnamese: g.vietnamese,
+          category: g.category,
+        })),
+      });
+      if (onApplyAiCues) {
+        onApplyAiCues(job.id, res.cues);
+      } else {
+        onUpdateCues(job.id, res.cues);
+      }
+      setExportNotice(
+        `AI Gemini đã dịch xong ${res.cues.length} câu phụ đề tiếng Việt và lưu vào Supabase!`
+      );
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'Lỗi khi dịch phụ đề bằng AI.');
+    } finally {
+      setAiBusyMsg(null);
+    }
+  };
+
+  const handleAiTranscribeFromStorage = async () => {
+    setAiError(null);
+    setExportNotice(null);
+    setAiBusyMsg('AI Groq Whisper đang tách lời thoại tiếng Trung từ video trên Backblaze B2...');
+    try {
+      const sttRes = await transcribeJobFromStorage(job.id);
+      if (sttRes.segments.length === 0) {
+        setExportNotice('AI không phát hiện lời thoại tiếng Trung rõ ràng trong video này.');
+        return;
+      }
+      setAiBusyMsg(`AI Gemini đang dịch ${sttRes.segments.length} câu thoại sang tiếng Việt...`);
+      const transRes = await translateJobSubtitles({
+        jobId: job.id,
+        projectId: job.projectId,
+        cues: sttRes.segments,
+        glossary: (project?.glossary ?? []).map((g) => ({
+          chinese: g.chinese,
+          vietnamese: g.vietnamese,
+          category: g.category,
+        })),
+      });
+      if (onApplyAiCues) {
+        onApplyAiCues(job.id, transRes.cues);
+      } else {
+        onUpdateCues(job.id, transRes.cues);
+      }
+      setExportNotice(
+        `Hoàn tất! Đã tách và dịch ${transRes.cues.length} câu Vietsub thật cho "${job.episodeTitle}".`
+      );
+    } catch (err) {
+      setAiError(
+        err instanceof Error
+          ? err.message
+          : 'Không tách được tiếng Trung từ video trên kho lưu trữ.'
+      );
+    } finally {
+      setAiBusyMsg(null);
+    }
+  };
+
+  const handleAiTranscribeLocalFile = async (file: File | undefined) => {
+    if (!file) return;
+    setAiError(null);
+    setExportNotice(null);
+    try {
+      const chunks = await extractAudioChunksFromFile(file, (msg) => setAiBusyMsg(msg));
+      const allSegs: TranscribedSegment[] = [];
+      for (let i = 0; i < chunks.length; i += 1) {
+        setAiBusyMsg(
+          `AI Groq Whisper đang nghe lời thoại tiếng Trung (phần ${i + 1}/${chunks.length})...`
+        );
+        const sttRes = await transcribeAudioChunk(
+          job.id,
+          chunks[i].blob,
+          chunks[i].fileName,
+          chunks[i].offsetSec
+        );
+        allSegs.push(...sttRes.segments);
+      }
+      if (allSegs.length === 0) {
+        setExportNotice('AI không phát hiện lời thoại tiếng Trung rõ ràng trong file này.');
+        return;
+      }
+      setAiBusyMsg(`AI Gemini đang dịch ${allSegs.length} câu thoại sang tiếng Việt...`);
+      const transRes = await translateJobSubtitles({
+        jobId: job.id,
+        projectId: job.projectId,
+        cues: allSegs,
+        glossary: (project?.glossary ?? []).map((g) => ({
+          chinese: g.chinese,
+          vietnamese: g.vietnamese,
+          category: g.category,
+        })),
+      });
+      if (onApplyAiCues) {
+        onApplyAiCues(job.id, transRes.cues);
+      } else {
+        onUpdateCues(job.id, transRes.cues);
+      }
+      if (!activeVideoUrl) {
+        setRemoteVideoUrl(URL.createObjectURL(file));
+      }
+      setExportNotice(
+        `Hoàn tất! Đã tách và dịch ${transRes.cues.length} câu Vietsub thật cho "${job.episodeTitle}".`
+      );
+    } catch (err) {
+      setAiError(
+        err instanceof Error ? err.message : 'Lỗi khi tách âm thanh và dịch bằng AI.'
+      );
+    } finally {
+      setAiBusyMsg(null);
     }
   };
 
@@ -158,10 +331,48 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
     setExportNotice(`Đã tải xuống file ${safeName}_vietsub.ass giữ nguyên font và màu đã chọn.`);
   };
 
-  const handleDemoRenderMP4 = () => {
-    setExportNotice(
-      'DEMO: Trên bản hoàn chỉnh ở Giai đoạn 9, lệnh này sẽ đẩy cấu hình phụ đề ASS vào hàng đợi FFmpeg Worker để gắn cứng phụ đề vào video MP4.'
-    );
+  const handleRenderMP4 = async () => {
+    if (!isBackendConfigured) {
+      setExportNotice(
+        'DEMO: Cần cấu hình VITE_API_BASE_URL và GitHub Render Worker để xuất file MP4 thật.'
+      );
+      return;
+    }
+
+    setAiError(null);
+    setExportNotice(null);
+    setRenderingMp4(true);
+    try {
+      const res = await requestRenderJob(job.id);
+      onJobStatusChanged?.(job.id, 'Rendering');
+      setExportNotice(res.message);
+    } catch (err) {
+      setAiError(
+        err instanceof Error ? err.message : 'Không thể gửi lệnh xuất MP4.'
+      );
+    } finally {
+      setRenderingMp4(false);
+    }
+  };
+
+  const handleDownloadOutputMP4 = async () => {
+    setAiError(null);
+    try {
+      const url = await getProtectedDownloadUrl(job.id, 'output');
+      const a = document.createElement('a');
+      a.href = url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.download = `${job.fileName.replace(/\.[^/.]+$/, '')}_vietsub.mp4`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setExportNotice('Đang tải video MP4 thành phẩm từ Backblaze B2...');
+    } catch (err) {
+      setAiError(
+        err instanceof Error ? err.message : 'Không lấy được link tải MP4.'
+      );
+    }
   };
 
   const effectiveAspect =
@@ -217,13 +428,33 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
             <span>Tải .ASS</span>
           </button>
 
+          {job.outputStorageKey && (
+            <button
+              type="button"
+              onClick={handleDownloadOutputMP4}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Tải MP4 thành phẩm</span>
+            </button>
+          )}
+
           <button
             type="button"
-            onClick={handleDemoRenderMP4}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap"
+            disabled={renderingMp4}
+            onClick={handleRenderMP4}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
           >
             <Film className="h-3.5 w-3.5" />
-            <span>Xuất MP4 gắn sub (Demo)</span>
+            <span>
+              {renderingMp4
+                ? 'Đang gửi lệnh xuất MP4...'
+                : isBackendConfigured
+                ? job.outputStorageKey
+                  ? 'Xuất lại MP4 (Cloud)'
+                  : 'Xuất MP4 + Thuyết minh'
+                : 'Xuất MP4 gắn sub (Demo)'}
+            </span>
           </button>
         </div>
       </div>
@@ -231,6 +462,18 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
       {exportNotice && (
         <div className="p-3.5 rounded-xl bg-blue-950/40 border border-blue-700/50 text-xs text-blue-200">
           {exportNotice}
+        </div>
+      )}
+
+      {aiError && (
+        <div className="p-3.5 rounded-xl bg-rose-950/40 border border-rose-700/50 text-xs text-rose-200">
+          {aiError}
+        </div>
+      )}
+
+      {aiBusyMsg && (
+        <div className="p-3.5 rounded-xl bg-violet-950/40 border border-violet-700/50 text-xs text-violet-200">
+          {aiBusyMsg}
         </div>
       )}
 
@@ -279,10 +522,10 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
                 />
               )}
 
-              {job.localVideoUrl ? (
+              {activeVideoUrl ? (
                 <video
                   ref={videoRef}
-                  src={job.localVideoUrl}
+                  src={activeVideoUrl}
                   onTimeUpdate={() => {
                     if (videoRef.current) {
                       setCurrentTime(Number(videoRef.current.currentTime.toFixed(1)));
@@ -344,7 +587,7 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
               <input
                 type="range"
                 min={0}
-                max={job.localVideoUrl && videoRef.current?.duration ? videoRef.current.duration : maxCueEnd}
+                max={activeVideoUrl && videoRef.current?.duration ? videoRef.current.duration : maxCueEnd}
                 step={0.1}
                 value={currentTime}
                 onChange={(e) => seekTo(Number(e.target.value))}
@@ -364,10 +607,27 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
                 <RotateCcw className="h-3.5 w-3.5" />
               </button>
             </div>
-            {!job.localVideoUrl && (
-              <p className="text-xs text-slate-500">
-                Đang xem trước trên ảnh tĩnh Demo. Để phát video thật, hãy tải video từ máy tính tại mục &ldquo;Dịch video mới&rdquo;.
-              </p>
+            {!activeVideoUrl && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <p className="text-xs text-slate-500">
+                  Đang xem trước trên ảnh tĩnh.
+                </p>
+                {isBackendConfigured && job.sourceType !== 'douyin_url' && (
+                  <button
+                    type="button"
+                    disabled={loadingRemoteVideo}
+                    onClick={handleLoadRemoteVideo}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-200 bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 rounded-lg transition-colors"
+                  >
+                    <Video className="h-3.5 w-3.5" />
+                    <span>
+                      {loadingRemoteVideo
+                        ? 'Đang lấy link video...'
+                        : 'Phát video gốc từ Backblaze B2'}
+                    </span>
+                  </button>
+                )}
+              </div>
             )}
           </div>
         </div>
@@ -400,19 +660,77 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
             </div>
 
             {rightTab === 'cues' && (
-              <button
-                type="button"
-                onClick={handleAddCue}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-300 bg-blue-600/15 hover:bg-blue-600/25 border border-blue-500/30 rounded-lg"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>Thêm câu</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {isBackendConfigured && (
+                  <>
+                    <input
+                      ref={localAudioInputRef}
+                      type="file"
+                      accept="video/mp4,video/quicktime,video/x-matroska,.mp4,.mov,.mkv"
+                      className="hidden"
+                      onChange={(e) =>
+                        handleAiTranscribeLocalFile(e.target.files?.[0])
+                      }
+                    />
+                    {job.cues.length > 0 ? (
+                      <button
+                        type="button"
+                        disabled={Boolean(aiBusyMsg)}
+                        onClick={handleAiTranslateExistingCues}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-violet-200 bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 rounded-lg disabled:opacity-60"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        <span>Dịch lại bằng AI</span>
+                      </button>
+                    ) : (
+                      <>
+                        {job.fileSizeBytes > 0 && job.fileSizeBytes <= 24 * 1024 * 1024 && (
+                          <button
+                            type="button"
+                            disabled={Boolean(aiBusyMsg)}
+                            onClick={handleAiTranscribeFromStorage}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-violet-200 bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 rounded-lg disabled:opacity-60"
+                          >
+                            <Sparkles className="h-3.5 w-3.5" />
+                            <span>AI tách & dịch từ B2</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={Boolean(aiBusyMsg)}
+                          onClick={() => localAudioInputRef.current?.click()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-200 bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 rounded-lg disabled:opacity-60"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>Chọn video để AI tách & dịch</span>
+                        </button>
+                      </>
+                    )}
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleAddCue}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-300 bg-blue-600/15 hover:bg-blue-600/25 border border-blue-500/30 rounded-lg"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Thêm câu</span>
+                </button>
+              </div>
             )}
           </div>
 
           {rightTab === 'cues' ? (
             <div className="divide-y divide-slate-800/70 max-h-[580px] overflow-y-auto">
+              {job.cues.length === 0 && (
+                <div className="p-8 text-center text-xs text-slate-400 space-y-2">
+                  <p>Tập phim này chưa có dòng phụ đề nào.</p>
+                  <p className="text-slate-500">
+                    Bấm &ldquo;Chọn video để AI tách & dịch&rdquo; ở góc phải trên (hoặc &ldquo;AI tách & dịch từ B2&rdquo; nếu video dưới 24MB) để AI tự nhận diện tiếng Trung và dịch tiếng Việt.
+                  </p>
+                </div>
+              )}
               {job.cues.map((cue, idx) => {
                 const isCurrent = activeCue?.id === cue.id;
                 return (

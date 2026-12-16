@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   Download,
+  Film,
   Link2,
   RefreshCw,
   Search,
@@ -16,6 +17,11 @@ import {
   generateSRT,
   JOB_STATUS_LABELS,
 } from '../../data/demoData';
+import {
+  getProtectedDownloadUrl,
+  isBackendConfigured,
+  requestRenderJob,
+} from '../../services/backendApi';
 import { DemoUser, EpisodeJob, JobStatus, Project } from '../../types/translator';
 
 interface HistoryViewProps {
@@ -24,6 +30,8 @@ interface HistoryViewProps {
   projects: Project[];
   onOpenSubtitleEditor: (jobId: string) => void;
   onRetryJob: (jobId: string) => void;
+  onRefreshJobs?: () => void;
+  onJobStatusChanged?: (jobId: string, status: EpisodeJob['status']) => void;
 }
 
 export const HistoryView: React.FC<HistoryViewProps> = ({
@@ -32,10 +40,13 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   projects,
   onOpenSubtitleEditor,
   onRetryJob,
+  onRefreshJobs,
+  onJobStatusChanged,
 }) => {
   const [statusFilter, setStatusFilter] = useState<'all' | 'Completed' | 'Running' | 'Failed'>('all');
   const [query, setQuery] = useState('');
   const [downloadNote, setDownloadNote] = useState<string | null>(null);
+  const [busyJobId, setBusyJobId] = useState<string | null>(null);
 
   const visibleJobs =
     currentUser.role === 'admin'
@@ -60,13 +71,26 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="font-display text-2xl font-semibold text-slate-50">
-          Lịch sử xử lý video
-        </h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Theo dõi toàn bộ hàng đợi xử lý, tải lại phụ đề hoặc video MP4 hoàn chỉnh.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl font-semibold text-slate-50">
+            Lịch sử xử lý video
+          </h1>
+          <p className="text-sm text-slate-400 mt-1">
+            Theo dõi toàn bộ hàng đợi xử lý, tải lại phụ đề hoặc video MP4 hoàn chỉnh.
+          </p>
+        </div>
+
+        {onRefreshJobs && (
+          <button
+            type="button"
+            onClick={onRefreshJobs}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-200 bg-[#0D1224] hover:bg-slate-800 border border-slate-800 rounded-lg transition-colors w-fit"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span>Làm mới trạng thái</span>
+          </button>
+        )}
       </div>
 
       {downloadNote && (
@@ -208,19 +232,82 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                           <Download className="h-3.5 w-3.5" />
                           <span>SRT</span>
                         </button>
-                        {job.status === 'Completed' && (
+                        {job.outputStorageKey ? (
                           <button
                             type="button"
-                            onClick={() =>
-                              setDownloadNote(
-                                `DEMO: Video MP4 hoàn chỉnh cho "${job.episodeTitle}" sẽ được tải trực tiếp từ Backblaze B2 sau khi hoàn thành Giai đoạn 9 (FFmpeg Worker).`
-                              )
-                            }
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-md"
+                            disabled={busyJobId === job.id}
+                            onClick={async () => {
+                              setBusyJobId(job.id);
+                              try {
+                                const url = await getProtectedDownloadUrl(job.id, 'output');
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.target = '_blank';
+                                a.rel = 'noopener noreferrer';
+                                a.download = `${job.fileName.replace(/\.[^/.]+$/, '')}_vietsub.mp4`;
+                                document.body.appendChild(a);
+                                a.click();
+                                document.body.removeChild(a);
+                                setDownloadNote(
+                                  `Đang tải video MP4 hoàn chỉnh cho "${job.episodeTitle}" từ Backblaze B2...`
+                                );
+                              } catch (err) {
+                                setDownloadNote(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Không lấy được link tải MP4.'
+                                );
+                              } finally {
+                                setBusyJobId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 rounded-md"
                           >
                             <Download className="h-3.5 w-3.5" />
-                            <span>MP4</span>
+                            <span>Tải MP4</span>
                           </button>
+                        ) : isBackendConfigured ? (
+                          <button
+                            type="button"
+                            disabled={busyJobId === job.id || job.status === 'Rendering'}
+                            onClick={async () => {
+                              setBusyJobId(job.id);
+                              try {
+                                const res = await requestRenderJob(job.id);
+                                onJobStatusChanged?.(job.id, 'Rendering');
+                                setDownloadNote(res.message);
+                              } catch (err) {
+                                setDownloadNote(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Không gửi được lệnh xuất MP4.'
+                                );
+                              } finally {
+                                setBusyJobId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-60 rounded-md"
+                          >
+                            <Film className="h-3.5 w-3.5" />
+                            <span>
+                              {job.status === 'Rendering' ? 'Đang xuất...' : 'Xuất MP4'}
+                            </span>
+                          </button>
+                        ) : (
+                          job.status === 'Completed' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDownloadNote(
+                                  `DEMO: Video MP4 hoàn chỉnh cho "${job.episodeTitle}" sẽ tải từ Backblaze B2 khi gắn Backend.`
+                                )
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-md"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              <span>MP4</span>
+                            </button>
+                          )
                         )}
                         {job.status === 'Failed' && (
                           <button

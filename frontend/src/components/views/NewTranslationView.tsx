@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   FileVideo,
@@ -17,6 +17,7 @@ import {
   SUBTITLE_PRESETS,
 } from '../../data/demoData';
 import { isSupabaseConfigured } from '../../lib/supabase';
+import { extractAudioChunksFromFile } from '../../services/audioExtractor';
 import {
   DouyinInspectResult,
   importDouyinLink,
@@ -24,6 +25,9 @@ import {
   isBackendConfigured,
   markUploadComplete,
   requestPresignedUpload,
+  transcribeAudioChunk,
+  TranscribedSegment,
+  translateJobSubtitles,
   uploadFileDirectToStorage,
 } from '../../services/backendApi';
 import { parseDouyinInput } from '../../services/douyinParser';
@@ -37,6 +41,7 @@ import {
   FilmFormat,
   OutputMode,
   Project,
+  SubtitleCue,
 } from '../../types/translator';
 
 interface NewTranslationViewProps {
@@ -89,9 +94,17 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [isSimulating, setIsSimulating] = useState(false);
   const [uploadPercent, setUploadPercent] = useState<number | null>(null);
+  const [aiStageNote, setAiStageNote] = useState<string | null>(null);
   const [simStepIndex, setSimStepIndex] = useState<number>(0);
   const [createdJobId, setCreatedJobId] = useState<string | null>(null);
   const [queueNote, setQueueNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (projects.length > 0 && !selectedProjectId) {
+      setSelectedProjectId(projects[0].id);
+      setProjectMode('existing');
+    }
+  }, [projects, selectedProjectId]);
 
   const parsedDouyin = parseDouyinInput(douyinInput);
 
@@ -376,9 +389,11 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
       try {
         setIsSimulating(true);
         setUploadPercent(0);
+        setAiStageNote('Đang chuẩn bị tải video lên Backblaze B2...');
         setSimStepIndex(1);
 
         let realProjectId = selectedProjectId;
+        let createdProjectGlossary = targetProject?.glossary ?? [];
         if (projectMode === 'new') {
           const createdRes = await dbCreateProjectDetailed(
             ownerId,
@@ -393,6 +408,7 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
             );
           }
           realProjectId = createdRes.project.id;
+          createdProjectGlossary = createdRes.project.glossary;
           onProjectCreated?.(createdRes.project);
         }
 
@@ -414,9 +430,64 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
 
         await uploadFileDirectToStorage(uploadUrl, selectedFile, (pct) => {
           setUploadPercent(pct);
+          setAiStageNote(`Đang tải video gốc lên Backblaze B2 (${pct}%)...`);
         });
 
         await markUploadComplete(jobId);
+
+        let finalCues: SubtitleCue[] = [];
+        let finalStatus: EpisodeJob['status'] = 'Pending';
+        let finalProgress = 15;
+        let finalNote =
+          'Đã tải video lên Backblaze B2 thành công.';
+
+        try {
+          const chunks = await extractAudioChunksFromFile(
+            selectedFile,
+            (statusMsg) => setAiStageNote(statusMsg)
+          );
+
+          const allChineseSegments: TranscribedSegment[] = [];
+          for (let i = 0; i < chunks.length; i += 1) {
+            setAiStageNote(
+              `AI Groq Whisper đang nghe lời thoại tiếng Trung (phần ${i + 1}/${chunks.length})...`
+            );
+            const sttRes = await transcribeAudioChunk(
+              jobId,
+              chunks[i].blob,
+              chunks[i].fileName,
+              chunks[i].offsetSec
+            );
+            allChineseSegments.push(...sttRes.segments);
+          }
+
+          if (allChineseSegments.length > 0) {
+            setAiStageNote(
+              `AI Gemini đang dịch ${allChineseSegments.length} câu thoại sang tiếng Việt...`
+            );
+            const transRes = await translateJobSubtitles({
+              jobId,
+              projectId: realProjectId,
+              cues: allChineseSegments,
+              glossary: createdProjectGlossary.map((g) => ({
+                chinese: g.chinese,
+                vietnamese: g.vietnamese,
+                category: g.category,
+              })),
+            });
+            finalCues = transRes.cues;
+            finalStatus = 'Completed';
+            finalProgress = 100;
+            finalNote = `Hoàn tất AI Vietsub! Đã nhận diện và dịch ${finalCues.length} câu thoại tiếng Trung sang tiếng Việt. Bấm nút bên dưới để xem video cùng phụ đề hoặc tải file .SRT / .ASS.`;
+          } else {
+            finalNote =
+              'Video đã tải lên Backblaze B2 nhưng AI không phát hiện lời thoại tiếng Trung rõ ràng trong đoạn âm thanh.';
+          }
+        } catch (aiErr) {
+          const msg =
+            aiErr instanceof Error ? aiErr.message : 'Chưa thể chạy AI tự động.';
+          finalNote = `Video đã tải lên Backblaze B2 thành công (trạng thái Đang chờ). Bước dịch AI tạm dừng: ${msg}`;
+        }
 
         const realJob: EpisodeJob = {
           id: jobId,
@@ -432,8 +503,8 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
           verticalFillMode,
           exportQuality,
           outputMode,
-          status: 'Pending',
-          progressPercent: 10,
+          status: finalStatus,
+          progressPercent: finalProgress,
           createdAt: 'Vừa xong',
           updatedAt: 'Vừa xong',
           previewImageUrl:
@@ -444,16 +515,19 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
           sourceType: 'upload',
           subtitleStyle: chosenStyle,
           voiceoverConfig: DEFAULT_VOICEOVER_CONFIG,
-          cues: [],
+          cues: finalCues,
         };
 
         onCreateJob(realJob);
         setCreatedJobId(jobId);
+        setQueueNote(finalNote);
+        setAiStageNote(null);
         setSimStepIndex(0);
         setIsSimulating(false);
       } catch (err) {
         setIsSimulating(false);
         setUploadPercent(null);
+        setAiStageNote(null);
         setError(err instanceof Error ? err.message : 'Lỗi khi tải video lên.');
       }
       return;
@@ -978,14 +1052,14 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
                   ? sourceMode === 'douyin'
                     ? 'Đang gửi link Douyin vào hàng đợi...'
                     : isBackendConfigured
-                    ? 'Đang tải video lên kho lưu trữ...'
+                    ? aiStageNote || 'Đang xử lý tải lên & dịch AI...'
                     : 'Đang chạy mô phỏng hàng đợi...'
                   : sourceMode === 'douyin'
                   ? isSupabaseConfigured
                     ? 'Lưu link Douyin & Đưa vào hàng đợi'
                     : 'Tạo tác vụ từ link Douyin (Demo)'
                   : isBackendConfigured
-                  ? 'Tải lên & Đưa vào hàng đợi'
+                  ? 'Tải lên & Dịch AI ngay'
                   : 'Bắt đầu dịch phim (Demo)'}
               </span>
             </button>
@@ -993,17 +1067,19 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
 
           {(isSimulating || createdJobId) && (
             <div className="p-5 bg-[#0D1224] border border-slate-800/80 rounded-xl space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-slate-200">
                   {isSupabaseConfigured && (isBackendConfigured || sourceMode === 'douyin')
-                    ? 'Trạng thái hàng đợi trên Supabase'
+                    ? 'Tiến trình xử lý thực tế (Cloud + AI)'
                     : 'Tiến độ hàng đợi tác vụ (Demo)'}
                 </span>
                 <span className="font-mono text-xs text-blue-400">
                   {isSupabaseConfigured && (isBackendConfigured || sourceMode === 'douyin')
-                    ? sourceMode === 'douyin' || uploadPercent === 100
+                    ? isSimulating
+                      ? aiStageNote || `${uploadPercent ?? 0}%`
+                      : sourceMode === 'douyin'
                       ? 'Đã vào hàng đợi (Pending)'
-                      : `${uploadPercent ?? 0}%`
+                      : 'Hoàn tất'
                     : `${Math.round(((simStepIndex + 1) / JOB_PIPELINE_STEPS.length) * 100)}%`}
                 </span>
               </div>

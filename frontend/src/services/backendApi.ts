@@ -2,7 +2,9 @@ import { supabase } from '../lib/supabase';
 import {
   ExportAspect,
   FilmFormat,
+  GlossaryTerm,
   OutputMode,
+  SubtitleCue,
   SubtitleStyleConfig,
   VoiceoverMixConfig,
 } from '../types/translator';
@@ -231,3 +233,120 @@ export async function importDouyinLink(
   }
   return data;
 }
+
+export interface TranscribedSegment {
+  startSec: number;
+  endSec: number;
+  chineseText: string;
+}
+
+export async function transcribeAudioChunk(
+  jobId: string,
+  audioBlob: Blob,
+  fileName: string,
+  offsetSec = 0
+): Promise<{ segments: TranscribedSegment[] }> {
+  const token = await getAccessToken();
+  const form = new FormData();
+  form.append('audio', audioBlob, fileName);
+  form.append('jobId', jobId);
+  form.append('offsetSec', String(offsetSec));
+
+  const res = await fetch(`${API_BASE_URL}/api/ai/transcribe`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+    body: form,
+  });
+
+  const data = await res.json();
+  if (!res.ok) {
+    const err = new Error(
+      data.error || 'Không tách được lời thoại tiếng Trung bằng AI.'
+    ) as Error & { code?: string; status?: number };
+    err.code = data.code;
+    err.status = res.status;
+    throw err;
+  }
+  return data as { segments: TranscribedSegment[] };
+}
+
+export async function transcribeJobFromStorage(
+  jobId: string
+): Promise<{ segments: TranscribedSegment[] }> {
+  const token = await getAccessToken();
+  const res = await fetch(`${API_BASE_URL}/api/ai/transcribe`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ jobId }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    const err = new Error(
+      data.error || 'Không tách được lời thoại từ video trên Backblaze B2.'
+    ) as Error & { code?: string; status?: number };
+    err.code = data.code;
+    err.status = res.status;
+    throw err;
+  }
+  return data as { segments: TranscribedSegment[] };
+}
+
+export async function translateJobSubtitles(payload: {
+  jobId: string;
+  projectId: string;
+  cues: Array<{
+    startSec: number;
+    endSec: number;
+    chineseText: string;
+  }>;
+  glossary?: Array<Pick<GlossaryTerm, 'chinese' | 'vietnamese' | 'category'>>;
+}): Promise<{ cues: SubtitleCue[]; status: 'Completed' }> {
+  const token = await getAccessToken();
+  const res = await fetch(`${API_BASE_URL}/api/ai/translate`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    const err = new Error(
+      data.error || 'Không dịch được phụ đề sang tiếng Việt bằng AI.'
+    ) as Error & { code?: string; status?: number };
+    err.code = data.code;
+    err.status = res.status;
+    throw err;
+  }
+  return data as { cues: SubtitleCue[]; status: 'Completed' };
+}
+
+export async function requestRenderJob(jobId: string): Promise<{
+  ok: boolean;
+  dispatched: boolean;
+  message: string;
+}> {
+  const token = await getAccessToken();
+  const res = await fetch(`${API_BASE_URL}/api/jobs/render`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ jobId }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(
+      data.error || 'Không gửi được yêu cầu xuất MP4 tới Cloud Render Worker.'
+    );
+  }
+  return data as { ok: boolean; dispatched: boolean; message: string };
+}
+

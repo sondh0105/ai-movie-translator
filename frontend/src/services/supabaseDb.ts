@@ -86,6 +86,8 @@ interface DbJobRow {
   voiceover_config: Partial<VoiceoverMixConfig> | null;
   source_type?: SourceType | null;
   source_url?: string | null;
+  input_storage_key?: string | null;
+  output_storage_key?: string | null;
   created_at: string;
   updated_at: string;
   subtitle_cues?: DbCueRow[];
@@ -213,6 +215,7 @@ export async function fetchUserWorkspace(userId: string): Promise<{
           : '/src/assets/images/drama_vertical_preview_1797249166059.jpg',
       sourceType: j.source_type ?? 'upload',
       sourceUrl: j.source_url ?? undefined,
+      outputStorageKey: j.output_storage_key ?? undefined,
       subtitleStyle: { ...defaultStyle, ...(j.subtitle_style ?? {}) },
       voiceoverConfig: {
         ...DEFAULT_VOICEOVER_CONFIG,

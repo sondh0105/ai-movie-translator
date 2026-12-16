@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Info, Mic, Play, Sliders, Volume2 } from 'lucide-react';
+import { Film, Info, Mic, Play, Sliders, Volume2 } from 'lucide-react';
 import { VIETNAMESE_VOICES } from '../../data/demoData';
+import { isBackendConfigured, requestRenderJob } from '../../services/backendApi';
 import {
   EpisodeJob,
   SpeakerRole,
@@ -14,6 +15,7 @@ interface VoiceoverViewProps {
   onSelectJob: (jobId: string) => void;
   onUpdateCues: (jobId: string, cues: SubtitleCue[]) => void;
   onUpdateVoiceConfig: (jobId: string, config: VoiceoverMixConfig) => void;
+  onJobStatusChanged?: (jobId: string, status: EpisodeJob['status']) => void;
 }
 
 const ROLE_LABELS: Record<SpeakerRole, string> = {
@@ -28,9 +30,11 @@ export const VoiceoverView: React.FC<VoiceoverViewProps> = ({
   onSelectJob,
   onUpdateCues,
   onUpdateVoiceConfig,
+  onJobStatusChanged,
 }) => {
   const job = jobs.find((j) => j.id === selectedJobId) ?? jobs[0];
   const [speechNote, setSpeechNote] = useState<string | null>(null);
+  const [renderBusy, setRenderBusy] = useState(false);
 
   if (!job) {
     return (
@@ -81,6 +85,24 @@ export const VoiceoverView: React.FC<VoiceoverViewProps> = ({
     window.speechSynthesis.speak(utterance);
   };
 
+  const handleTriggerCloudVoiceover = async () => {
+    setRenderBusy(true);
+    setSpeechNote(null);
+    try {
+      const res = await requestRenderJob(job.id);
+      onJobStatusChanged?.(job.id, 'Rendering');
+      setSpeechNote(res.message);
+    } catch (err) {
+      setSpeechNote(
+        err instanceof Error
+          ? err.message
+          : 'Không thể gửi lệnh lồng tiếng Edge-TTS tới Cloud Worker.'
+      );
+    } finally {
+      setRenderBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -93,17 +115,35 @@ export const VoiceoverView: React.FC<VoiceoverViewProps> = ({
           </p>
         </div>
 
-        <select
-          value={job.id}
-          onChange={(e) => onSelectJob(e.target.value)}
-          className="px-3 py-2 text-xs bg-[#0D1224] border border-slate-800 rounded-lg text-slate-100 max-w-xs"
-        >
-          {jobs.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.episodeTitle}
-            </option>
-          ))}
-        </select>
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={job.id}
+            onChange={(e) => onSelectJob(e.target.value)}
+            className="px-3 py-2 text-xs bg-[#0D1224] border border-slate-800 rounded-lg text-slate-100 max-w-xs"
+          >
+            {jobs.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.episodeTitle}
+              </option>
+            ))}
+          </select>
+
+          {isBackendConfigured && (
+            <button
+              type="button"
+              disabled={renderBusy}
+              onClick={handleTriggerCloudVoiceover}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-violet-600 hover:bg-violet-500 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <Film className="h-3.5 w-3.5" />
+              <span>
+                {renderBusy
+                  ? 'Đang gửi lệnh lồng tiếng...'
+                  : 'Xuất MP4 Thuyết minh (Edge-TTS)'}
+              </span>
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="flex items-start gap-3 p-4 rounded-xl bg-violet-950/25 border border-violet-700/40 text-xs text-violet-200">
