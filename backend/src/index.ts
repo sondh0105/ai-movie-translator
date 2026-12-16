@@ -7,6 +7,8 @@ export interface Env {
   S3_ACCESS_KEY_ID?: string;
   S3_SECRET_ACCESS_KEY?: string;
   ALLOWED_ORIGIN?: string;
+  GROQ_API_KEY?: string;
+  GEMINI_API_KEY?: string;
 }
 
 interface ProfileRow {
@@ -19,6 +21,12 @@ interface ProfileRow {
   storage_limit_bytes?: number;
   jobs_this_month?: number;
   max_jobs_per_month?: number;
+}
+
+interface RawCueInput {
+  startSec: number;
+  endSec: number;
+  chineseText: string;
 }
 
 function cleanStr(value: unknown): string {
@@ -358,7 +366,6 @@ async function configureB2CorsNativeOrS3(
 ): Promise<{ ok: boolean; status: number; message: string }> {
   const { endpoint, bucket, accessKeyId, secretAccessKey, region } = getS3Config(env);
 
-  // 1. Xác thực trực tiếp qua Backblaze B2 Native API (không phụ thuộc chữ ký SigV4)
   const basicAuth = btoa(`${accessKeyId}:${secretAccessKey}`);
   const authRes = await fetch('https://api.backblazeb2.com/b2api/v2/b2_authorize_account', {
     method: 'GET',
@@ -372,7 +379,7 @@ async function configureB2CorsNativeOrS3(
     return {
       ok: false,
       status: authRes.status,
-      message: `Sai S3_ACCESS_KEY_ID hoặc S3_SECRET_ACCESS_KEY trên Cloudflare Worker (Backblaze báo HTTP ${authRes.status}: ${errText.slice(0, 180)}). Hãy kiểm tra lại xem có gõ nhầm chữ I hoa / l thường không, hoặc tạo lại Application Key mới trên Backblaze B2.`,
+      message: `Sai S3_ACCESS_KEY_ID hoặc S3_SECRET_ACCESS_KEY trên Cloudflare Worker (Backblaze báo HTTP ${authRes.status}: ${errText.slice(0, 180)}).`,
     };
   }
 
@@ -389,7 +396,6 @@ async function configureB2CorsNativeOrS3(
 
   const capabilities = authData.allowed?.capabilities || [];
 
-  // 2. Nếu Key có quyền writeBuckets -> dùng b2_update_bucket để bật CORS chuẩn
   if (capabilities.includes('writeBuckets')) {
     let bucketId = authData.allowed?.bucketId || '';
     if (!bucketId) {
@@ -459,7 +465,6 @@ async function configureB2CorsNativeOrS3(
     }
   }
 
-  // 3. Thử S3 PutBucketCors theo virtual-hosted style
   const vhost = `${bucket}.${endpoint}`;
   const { amzDate, dateStamp } = getAmzDates();
   const allowedOriginEnv = cleanStr(env.ALLOWED_ORIGIN);
@@ -593,8 +598,93 @@ async function resolveDouyinUrl(rawInput: string) {
     title: title || undefined,
     note: videoId
       ? `Đã nhận diện video Douyin ID ${videoId}. Tác vụ sẽ được lưu vào hàng đợi Supabase.`
-      : 'Đã chuẩn hóa link Douyin. Video thực sẽ được tải bởi Worker yt-dlp ở Giai đoạn 5.',
+      : 'Đã chuẩn hóa link Douyin. Video thực sẽ được tải bởi Worker yt-dlp ở Giai đoạn 8.',
   };
+}
+
+// --- AI Translation batching via Gemini ---
+async function translateBatchWithGemini(
+  geminiKey: string,
+  batch: Array<{ index: number; chineseText: string }>,
+  glossary: Array<{ chinese: string; vietnamese: string; category: string }>
+): Promise<
+  Array<{
+    index: number;
+    vietnameseText: string;
+    speaker: 'male' | 'female' | 'narrator';
+    characterName: string;
+  }>
+> {
+  const glossaryText =
+    glossary.length > 0
+      ? glossary
+          .map((g) => `- "${g.chinese}" => "${g.vietnamese}" (${g.category})`)
+          .join('\n')
+      : '(Chưa có từ điển riêng)';
+
+  const prompt = `Bạn là biên dịch viên chuyên nghiệp dịch phụ đề phim Trung Quốc / phim ngắn Douyin sang tiếng Việt tự nhiên, giàu cảm xúc, đúng ngữ cảnh đối thoại.
+
+Từ điển tên riêng & thuật ngữ bắt buộc giữ đúng:
+${glossaryText}
+
+Nhiệm vụ: Dịch từng câu thoại tiếng Trung trong mảng JSON sau sang tiếng Việt, giữ nguyên trường "index", đoán hợp lý người nói ("male", "female", hoặc "narrator") và tên ngắn nhân vật ("Nam chính", "Nữ chính", "Người dẫn chuyện", hoặc tên nhân vật nếu rõ).
+
+Trả về ĐÚNG 1 mảng JSON gồm các phần tử dạng:
+[{"index": 1, "vietnameseText": "...", "speaker": "male", "characterName": "Nam chính"}]
+
+Danh sách câu cần dịch:
+${JSON.stringify(batch)}`;
+
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiKey)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          temperature: 0.25,
+        },
+      }),
+    }
+  );
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Gemini API lỗi (${res.status}): ${errText.slice(0, 220)}`);
+  }
+
+  const data = (await res.json()) as {
+    candidates?: Array<{
+      content?: { parts?: Array<{ text?: string }> };
+    }>;
+  };
+
+  const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+  const cleaned = rawText
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+
+  const parsed = JSON.parse(cleaned) as Array<{
+    index: number;
+    vietnameseText?: string;
+    speaker?: string;
+    characterName?: string;
+  }>;
+
+  return parsed.map((item) => {
+    const sp =
+      item.speaker === 'female' || item.speaker === 'narrator' ? item.speaker : 'male';
+    return {
+      index: Number(item.index),
+      vietnameseText: cleanStr(item.vietnameseText),
+      speaker: sp,
+      characterName: cleanStr(item.characterName) || (sp === 'female' ? 'Nữ chính' : 'Nam chính'),
+    };
+  });
 }
 
 export default {
@@ -622,6 +712,8 @@ export default {
                 cleanStr(env.S3_ACCESS_KEY_ID) &&
                 cleanStr(env.S3_SECRET_ACCESS_KEY)
             ),
+            hasGroq: Boolean(cleanStr(env.GROQ_API_KEY)),
+            hasGemini: Boolean(cleanStr(env.GEMINI_API_KEY)),
             envKeys: Object.keys(env).sort(),
           },
           200,
@@ -670,7 +762,7 @@ export default {
           exportAspect: '9:16' | '16:9';
           verticalFillMode: 'crop' | 'blur';
           exportQuality: '720p' | '1080p';
-          outputMode: 'vietsub' | 'voiceover_sub' | 'voiceover_only';
+          outputMode: 'vietsub' | 'voiceover' | 'both';
           subtitleStyle: Record<string, unknown>;
           voiceoverConfig: Record<string, unknown>;
         };
@@ -697,10 +789,10 @@ export default {
           file_size_bytes: fileSize,
           duration_sec: Math.round(Number(body.durationSec || 0)),
           source_aspect: body.sourceAspect || '9:16',
-          export_aspect: body.exportAspect || '9:16',
+          export_aspect: body.exportAspect || 'original',
           vertical_fill_mode: body.verticalFillMode || 'blur',
           export_quality: body.exportQuality || '1080p',
-          output_mode: body.outputMode || 'vietsub',
+          output_mode: body.outputMode || 'both',
           status: 'Uploading',
           progress_percent: 2,
           subtitle_style: body.subtitleStyle || {},
@@ -766,7 +858,7 @@ export default {
             method: 'PATCH',
             body: JSON.stringify({
               status: 'Pending',
-              progress_percent: 5,
+              progress_percent: 10,
               updated_at: new Date().toISOString(),
             }),
           }
@@ -867,10 +959,10 @@ export default {
           episodeTitle: string;
           douyinUrl: string;
           durationSec?: number;
-          exportAspect: '9:16' | '16:9';
+          exportAspect: 'original' | '9:16' | '16:9';
           verticalFillMode: 'crop' | 'blur';
           exportQuality: '720p' | '1080p';
-          outputMode: 'vietsub' | 'voiceover_sub' | 'voiceover_only';
+          outputMode: 'vietsub' | 'voiceover' | 'both';
           subtitleStyle: Record<string, unknown>;
           voiceoverConfig: Record<string, unknown>;
         };
@@ -893,10 +985,10 @@ export default {
           file_size_bytes: 0,
           duration_sec: Math.round(Number(body.durationSec || 60)),
           source_aspect: '9:16',
-          export_aspect: body.exportAspect || '9:16',
+          export_aspect: body.exportAspect || 'original',
           vertical_fill_mode: body.verticalFillMode || 'blur',
           export_quality: body.exportQuality || '1080p',
-          output_mode: body.outputMode || 'vietsub',
+          output_mode: body.outputMode || 'both',
           status: 'Pending',
           progress_percent: 5,
           subtitle_style: body.subtitleStyle || {},
@@ -928,12 +1020,266 @@ export default {
             videoId: info.videoId,
             fileName,
             downloadedToStorage: false,
-            note: 'Đã lưu link Douyin vào hàng đợi Supabase. Video sẽ được Worker yt-dlp tải và tách giọng ở Giai đoạn 5.',
+            note: 'Đã lưu link Douyin vào hàng đợi Supabase.',
           },
           200,
           env,
           request
         );
+      }
+
+      // 8. AI Stage 5: Transcribe Chinese audio via Groq Whisper (whisper-large-v3-turbo)
+      if (request.method === 'POST' && pathname === '/api/ai/transcribe') {
+        const auth = await verifyUserAndProfile(request, env);
+        if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status, env, request);
+
+        const groqKey = cleanStr(env.GROQ_API_KEY);
+        if (!groqKey) {
+          return jsonResponse(
+            {
+              error: 'Worker chưa có biến GROQ_API_KEY trên Cloudflare. Hãy thêm GROQ_API_KEY miễn phí từ console.groq.com.',
+              code: 'MISSING_AI_KEY',
+            },
+            503,
+            env,
+            request
+          );
+        }
+
+        const contentType = request.headers.get('Content-Type') || '';
+        const groqForm = new FormData();
+        groqForm.append('model', 'whisper-large-v3-turbo');
+        groqForm.append('language', 'zh');
+        groqForm.append('response_format', 'verbose_json');
+        groqForm.append('timestamp_granularities[]', 'segment');
+
+        let jobId = '';
+        let offsetSec = 0;
+
+        if (contentType.includes('multipart/form-data')) {
+          const inForm = await request.formData();
+          const audioField = inForm.get('audio');
+          jobId = cleanStr(inForm.get('jobId'));
+          offsetSec = Number(inForm.get('offsetSec') || 0) || 0;
+
+          if (!audioField || typeof audioField === 'string') {
+            return jsonResponse({ error: 'Thiếu dữ liệu âm thanh (audio).' }, 400, env, request);
+          }
+          groqForm.append('file', audioField, audioField.name || 'audio.wav');
+        } else {
+          const body = (await request.json()) as { jobId?: string };
+          jobId = cleanStr(body.jobId);
+          if (!jobId) {
+            return jsonResponse({ error: 'Thiếu jobId.' }, 400, env, request);
+          }
+
+          const jobRes = await supaRestFetch(
+            env,
+            auth.authHeader,
+            `/rest/v1/episode_jobs?id=eq.${encodeURIComponent(jobId)}&select=*&limit=1`,
+            { method: 'GET' }
+          );
+          const jobs = jobRes.ok ? ((await jobRes.json()) as Array<Record<string, unknown>>) : [];
+          if (jobs.length === 0) {
+            return jsonResponse({ error: 'Không tìm thấy tác vụ trên Supabase.' }, 404, env, request);
+          }
+          const job = jobs[0];
+          const storageKey = cleanStr(job.input_storage_key);
+          if (!storageKey) {
+            return jsonResponse({ error: 'Tác vụ này chưa có file video trên Backblaze B2.' }, 400, env, request);
+          }
+          const presignedGet = await createPresignedS3Url(env, 'GET', storageKey, 600);
+          groqForm.append('url', presignedGet);
+        }
+
+        const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${groqKey}`,
+          },
+          body: groqForm,
+        });
+
+        if (!groqRes.ok) {
+          const errText = await groqRes.text();
+          return jsonResponse(
+            { error: `Groq Whisper lỗi (${groqRes.status}): ${errText.slice(0, 220)}` },
+            groqRes.status >= 400 ? groqRes.status : 500,
+            env,
+            request
+          );
+        }
+
+        const groqData = (await groqRes.json()) as {
+          text?: string;
+          segments?: Array<{ start?: number; end?: number; text?: string }>;
+        };
+
+        const rawSegments = Array.isArray(groqData.segments) ? groqData.segments : [];
+        const segments = rawSegments
+          .map((s) => ({
+            startSec: Number(((s.start || 0) + offsetSec).toFixed(2)),
+            endSec: Number(((s.end || (s.start || 0) + 2) + offsetSec).toFixed(2)),
+            chineseText: cleanStr(s.text),
+          }))
+          .filter((s) => s.chineseText.length > 0);
+
+        if (jobId) {
+          await supaRestFetch(
+            env,
+            auth.authHeader,
+            `/rest/v1/episode_jobs?id=eq.${encodeURIComponent(jobId)}`,
+            {
+              method: 'PATCH',
+              body: JSON.stringify({
+                status: 'Translating',
+                progress_percent: 55,
+                updated_at: new Date().toISOString(),
+              }),
+            }
+          );
+        }
+
+        return jsonResponse({ segments }, 200, env, request);
+      }
+
+      // 9. AI Stage 6: Translate Chinese cues -> Vietnamese via Gemini + save subtitle_cues
+      if (request.method === 'POST' && pathname === '/api/ai/translate') {
+        const auth = await verifyUserAndProfile(request, env);
+        if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status, env, request);
+
+        const geminiKey = cleanStr(env.GEMINI_API_KEY);
+        if (!geminiKey) {
+          return jsonResponse(
+            {
+              error: 'Worker chưa có biến GEMINI_API_KEY trên Cloudflare. Hãy thêm GEMINI_API_KEY miễn phí từ aistudio.google.com/apikey.',
+              code: 'MISSING_AI_KEY',
+            },
+            503,
+            env,
+            request
+          );
+        }
+
+        const body = (await request.json()) as {
+          jobId?: string;
+          projectId?: string;
+          cues?: RawCueInput[];
+          glossary?: Array<{ chinese: string; vietnamese: string; category: string }>;
+        };
+
+        const inputCues = Array.isArray(body.cues) ? body.cues : [];
+        if (inputCues.length === 0) {
+          return jsonResponse({ error: 'Không có câu thoại nào để dịch.' }, 400, env, request);
+        }
+
+        let glossary = Array.isArray(body.glossary) ? body.glossary : [];
+        if (glossary.length === 0 && body.projectId) {
+          const glossRes = await supaRestFetch(
+            env,
+            auth.authHeader,
+            `/rest/v1/glossary_terms?project_id=eq.${encodeURIComponent(body.projectId)}&select=chinese_term,vietnamese_term,category`,
+            { method: 'GET' }
+          );
+          if (glossRes.ok) {
+            const rows = (await glossRes.json()) as Array<{
+              chinese_term: string;
+              vietnamese_term: string;
+              category: string;
+            }>;
+            glossary = rows.map((r) => ({
+              chinese: r.chinese_term,
+              vietnamese: r.vietnamese_term,
+              category: r.category,
+            }));
+          }
+        }
+
+        const indexed = inputCues.map((c, i) => ({
+          index: i + 1,
+          startSec: Number(c.startSec || 0),
+          endSec: Math.max(Number(c.startSec || 0) + 0.5, Number(c.endSec || 0)),
+          chineseText: cleanStr(c.chineseText),
+        }));
+
+        const translatedMap = new Map<
+          number,
+          { vietnameseText: string; speaker: 'male' | 'female' | 'narrator'; characterName: string }
+        >();
+
+        const BATCH_SIZE = 35;
+        for (let i = 0; i < indexed.length; i += BATCH_SIZE) {
+          const slice = indexed.slice(i, i + BATCH_SIZE).map((c) => ({
+            index: c.index,
+            chineseText: c.chineseText,
+          }));
+          const batchResult = await translateBatchWithGemini(geminiKey, slice, glossary);
+          for (const item of batchResult) {
+            translatedMap.set(item.index, {
+              vietnameseText: item.vietnameseText,
+              speaker: item.speaker,
+              characterName: item.characterName,
+            });
+          }
+        }
+
+        const finalCues = indexed.map((c) => {
+          const tr = translatedMap.get(c.index);
+          return {
+            id: crypto.randomUUID(),
+            index: c.index,
+            startSec: c.startSec,
+            endSec: c.endSec,
+            chineseText: c.chineseText,
+            vietnameseText: tr?.vietnameseText || c.chineseText,
+            speaker: tr?.speaker || ('male' as const),
+            characterName: tr?.characterName || 'Nhân vật',
+          };
+        });
+
+        const jobId = cleanStr(body.jobId);
+        if (jobId) {
+          await supaRestFetch(
+            env,
+            auth.authHeader,
+            `/rest/v1/subtitle_cues?job_id=eq.${encodeURIComponent(jobId)}`,
+            { method: 'DELETE' }
+          );
+
+          await supaRestFetch(env, auth.authHeader, '/rest/v1/subtitle_cues', {
+            method: 'POST',
+            body: JSON.stringify(
+              finalCues.map((c) => ({
+                id: c.id,
+                job_id: jobId,
+                owner_id: auth.userId,
+                cue_index: c.index,
+                start_sec: c.startSec,
+                end_sec: c.endSec,
+                chinese_text: c.chineseText,
+                vietnamese_text: c.vietnameseText,
+                speaker: c.speaker,
+                character_name: c.characterName,
+              }))
+            ),
+          });
+
+          await supaRestFetch(
+            env,
+            auth.authHeader,
+            `/rest/v1/episode_jobs?id=eq.${encodeURIComponent(jobId)}`,
+            {
+              method: 'PATCH',
+              body: JSON.stringify({
+                status: 'Completed',
+                progress_percent: 100,
+                updated_at: new Date().toISOString(),
+              }),
+            }
+          );
+        }
+
+        return jsonResponse({ cues: finalCues, status: 'Completed' }, 200, env, request);
       }
 
       return jsonResponse({ error: `Không tìm thấy đường dẫn ${pathname}` }, 404, env, request);
