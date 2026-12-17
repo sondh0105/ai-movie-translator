@@ -159,8 +159,11 @@ export default function App() {
           );
         }
         if (data.jobs.length > 0) {
+          const firstTranslated = data.jobs.find((j) => j.cues.length > 0);
           setSelectedJobId((prev) =>
-            data.jobs.some((j) => j.id === prev) ? prev : data.jobs[0].id
+            data.jobs.some((j) => j.id === prev)
+              ? prev
+              : (firstTranslated ?? data.jobs[0]).id
           );
         }
       } else if (fallbackEmail) {

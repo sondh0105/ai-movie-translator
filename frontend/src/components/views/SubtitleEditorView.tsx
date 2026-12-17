@@ -450,7 +450,7 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
           >
             {jobs.map((item) => (
               <option key={item.id} value={item.id}>
-                {item.episodeTitle} ({item.sourceAspect})
+                {item.episodeTitle} ({item.cues.length > 0 ? `${item.cues.length} câu` : 'Chưa dịch'})
               </option>
             ))}
           </select>
@@ -786,11 +786,67 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
           {rightTab === 'cues' ? (
             <div className="divide-y divide-slate-800/70 max-h-[580px] overflow-y-auto">
               {job.cues.length === 0 && (
-                <div className="p-8 text-center text-xs text-slate-400 space-y-2">
-                  <p>Tập phim này chưa có dòng phụ đề nào.</p>
-                  <p className="text-slate-500">
-                    Bấm &ldquo;Chọn video để AI tách & dịch&rdquo; ở góc phải trên (hoặc &ldquo;AI tách & dịch từ B2&rdquo; nếu video dưới 24MB) để AI tự nhận diện tiếng Trung và dịch tiếng Việt.
-                  </p>
+                <div className="p-8 text-center text-xs text-slate-400 space-y-4">
+                  <div className="space-y-1.5">
+                    <p className="text-sm font-medium text-slate-200">
+                      Tập phim này ({job.episodeTitle}) chưa có lời thoại được dịch.
+                    </p>
+                    <p className="text-slate-400 max-w-lg mx-auto leading-relaxed">
+                      {job.sourceType === 'douyin_url'
+                        ? 'Video từ link Douyin chưa được máy chủ tải về tách chữ. Hãy bấm nút dưới đây để Cloud Worker tự tải và dịch, hoặc chọn file MP4 từ máy để dịch ngay.'
+                        : 'Hãy chọn file video từ máy (tự cắt tối đa 3 phút/phần) để AI nhận diện tiếng Trung và hiện chữ tiếng Việt ngay tại đây để bạn sửa.'}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-center gap-2.5">
+                    {isBackendConfigured && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={Boolean(aiBusyMsg)}
+                          onClick={() => localAudioInputRef.current?.click()}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded-lg disabled:opacity-60"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>Chọn video để AI tách & dịch ngay</span>
+                        </button>
+
+                        {job.sourceType === 'douyin_url' ? (
+                          <button
+                            type="button"
+                            disabled={renderingMp4}
+                            onClick={handleRenderMP4}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-violet-100 bg-violet-600 hover:bg-violet-500 rounded-lg disabled:opacity-60"
+                          >
+                            <Film className="h-3.5 w-3.5" />
+                            <span>Tải Douyin & Dịch trên Cloud Worker</span>
+                          </button>
+                        ) : (
+                          job.fileSizeBytes > 0 &&
+                          job.fileSizeBytes <= 24 * 1024 * 1024 && (
+                            <button
+                              type="button"
+                              disabled={Boolean(aiBusyMsg)}
+                              onClick={handleAiTranscribeFromStorage}
+                              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-violet-200 bg-violet-600/25 hover:bg-violet-600/40 border border-violet-500/40 rounded-lg disabled:opacity-60"
+                            >
+                              <Sparkles className="h-3.5 w-3.5" />
+                              <span>AI tách & dịch từ B2</span>
+                            </button>
+                          )
+                        )}
+                      </>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={handleAddCue}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-blue-200 bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 rounded-lg"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>Thêm câu thủ công</span>
+                    </button>
+                  </div>
                 </div>
               )}
               {job.cues.map((cue, idx) => {
