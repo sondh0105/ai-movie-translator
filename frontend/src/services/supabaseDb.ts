@@ -215,7 +215,12 @@ export async function fetchUserWorkspace(userId: string): Promise<{
           : '/src/assets/images/drama_vertical_preview_1797249166059.jpg',
       sourceType: j.source_type ?? 'upload',
       sourceUrl: j.source_url ?? undefined,
+      inputStorageKey: j.input_storage_key ?? undefined,
       outputStorageKey: j.output_storage_key ?? undefined,
+      clipStartSec: j.voiceover_config?.clipStartSec,
+      clipEndSec: j.voiceover_config?.clipEndSec,
+      partIndex: j.voiceover_config?.partIndex,
+      totalParts: j.voiceover_config?.totalParts,
       subtitleStyle: { ...defaultStyle, ...(j.subtitle_style ?? {}) },
       voiceoverConfig: {
         ...DEFAULT_VOICEOVER_CONFIG,
@@ -357,6 +362,14 @@ export async function dbDeleteGlossaryTerm(termId: string): Promise<void> {
 
 export async function dbCreateJobWithCues(job: EpisodeJob): Promise<string | null> {
   if (!supabase) return null;
+  const mergedVoiceoverConfig: VoiceoverMixConfig = {
+    ...job.voiceoverConfig,
+    ...(job.clipStartSec !== undefined ? { clipStartSec: job.clipStartSec } : {}),
+    ...(job.clipEndSec !== undefined ? { clipEndSec: job.clipEndSec } : {}),
+    ...(job.partIndex !== undefined ? { partIndex: job.partIndex } : {}),
+    ...(job.totalParts !== undefined ? { totalParts: job.totalParts } : {}),
+  };
+
   const insertRow: Record<string, unknown> = {
     project_id: job.projectId,
     owner_id: job.ownerId,
@@ -373,8 +386,12 @@ export async function dbCreateJobWithCues(job: EpisodeJob): Promise<string | nul
     status: job.status,
     progress_percent: job.progressPercent,
     subtitle_style: job.subtitleStyle,
-    voiceover_config: job.voiceoverConfig,
+    voiceover_config: mergedVoiceoverConfig,
   };
+
+  if (job.inputStorageKey) {
+    insertRow.input_storage_key = job.inputStorageKey;
+  }
 
   if (job.sourceType === 'douyin_url' && job.sourceUrl) {
     insertRow.source_type = 'douyin_url';

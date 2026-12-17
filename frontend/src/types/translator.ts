@@ -71,6 +71,10 @@ export interface VoiceoverMixConfig {
   originalDialogueVolume: number;
   keepBackgroundMusic: boolean;
   autoTimeAlign: boolean;
+  clipStartSec?: number;
+  clipEndSec?: number;
+  partIndex?: number;
+  totalParts?: number;
 }
 
 export interface GlossaryTerm {
@@ -104,7 +108,12 @@ export interface EpisodeJob {
   localVideoUrl?: string;
   sourceType?: SourceType;
   sourceUrl?: string;
+  inputStorageKey?: string;
   outputStorageKey?: string;
+  clipStartSec?: number;
+  clipEndSec?: number;
+  partIndex?: number;
+  totalParts?: number;
   cues: SubtitleCue[];
   subtitleStyle: SubtitleStyleConfig;
   voiceoverConfig: VoiceoverMixConfig;

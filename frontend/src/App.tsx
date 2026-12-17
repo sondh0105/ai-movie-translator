@@ -315,7 +315,11 @@ export default function App() {
     if (isSupabaseConfigured && supabaseUserId) {
       const alreadyPersisted = !jobWithRealProj.id.startsWith('job-');
       if (alreadyPersisted) {
-        setJobs((prev) => [jobWithRealProj, ...prev]);
+        setJobs((prev) =>
+          prev.some((j) => j.id === jobWithRealProj.id)
+            ? prev.map((j) => (j.id === jobWithRealProj.id ? jobWithRealProj : j))
+            : [jobWithRealProj, ...prev]
+        );
         return;
       }
       const createdJobId = await dbCreateJobWithCues({
@@ -653,9 +657,16 @@ export default function App() {
           {activePage === 'translate-new' && (
             <NewTranslationView
               projects={projects}
+              jobs={jobs}
               ownerId={supabaseUserId ?? currentUser.id}
               onCreateJob={handleCreateJob}
-              onProjectCreated={(proj) => setProjects((prev) => [proj, ...prev])}
+              onProjectCreated={(proj) =>
+                setProjects((prev) =>
+                  prev.some((p) => p.id === proj.id) ? prev : [proj, ...prev]
+                )
+              }
+              onUpdateCues={handleUpdateCues}
+              onApplyAiCues={handleApplyAiCues}
               onOpenSubtitleEditor={handleOpenSubtitleEditor}
             />
           )}

@@ -77,8 +77,14 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
   const [aiBusyMsg, setAiBusyMsg] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
 
+  const clipStart = job?.clipStartSec ?? 0;
+  const clipDuration =
+    job?.clipEndSec && job.clipEndSec > clipStart
+      ? job.clipEndSec - clipStart
+      : undefined;
+
   const maxCueEnd = job
-    ? Math.max(25, ...job.cues.map((c) => c.endSec + 1))
+    ? Math.max(clipDuration ?? 25, ...job.cues.map((c) => c.endSec + 1))
     : 25;
 
   const activeVideoUrl = job?.localVideoUrl || remoteVideoUrl;
@@ -120,6 +126,12 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
   const togglePlay = () => {
     if (activeVideoUrl && videoRef.current) {
       if (videoRef.current.paused) {
+        if (
+          videoRef.current.currentTime < clipStart ||
+          (job.clipEndSec && videoRef.current.currentTime >= job.clipEndSec)
+        ) {
+          videoRef.current.currentTime = clipStart;
+        }
         void videoRef.current.play();
         setIsPlaying(true);
       } else {
@@ -132,9 +144,10 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
   };
 
   const seekTo = (sec: number) => {
-    setCurrentTime(sec);
+    const clamped = Math.max(0, sec);
+    setCurrentTime(clamped);
     if (activeVideoUrl && videoRef.current) {
-      videoRef.current.currentTime = sec;
+      videoRef.current.currentTime = clipStart + clamped;
     }
   };
 
@@ -236,19 +249,39 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
     setAiError(null);
     setExportNotice(null);
     try {
-      const chunks = await extractAudioChunksFromFile(file, (msg) => setAiBusyMsg(msg));
+      const clipRange =
+        job.clipEndSec && job.clipEndSec > (job.clipStartSec ?? 0)
+          ? { startSec: job.clipStartSec ?? 0, endSec: job.clipEndSec }
+          : undefined;
+      const chunks = await extractAudioChunksFromFile(
+        file,
+        (msg) => setAiBusyMsg(msg),
+        clipRange
+      );
       const allSegs: TranscribedSegment[] = [];
+      let partialWarning: string | null = null;
       for (let i = 0; i < chunks.length; i += 1) {
         setAiBusyMsg(
           `AI Groq Whisper đang nghe lời thoại tiếng Trung (phần ${i + 1}/${chunks.length})...`
         );
-        const sttRes = await transcribeAudioChunk(
-          job.id,
-          chunks[i].blob,
-          chunks[i].fileName,
-          chunks[i].offsetSec
-        );
-        allSegs.push(...sttRes.segments);
+        try {
+          const sttRes = await transcribeAudioChunk(
+            job.id,
+            chunks[i].blob,
+            chunks[i].fileName,
+            chunks[i].offsetSec
+          );
+          allSegs.push(...sttRes.segments);
+        } catch (chunkErr) {
+          if (allSegs.length > 0) {
+            partialWarning =
+              chunkErr instanceof Error
+                ? chunkErr.message
+                : 'Đạt giới hạn miễn phí tạm thời của Groq.';
+            break;
+          }
+          throw chunkErr;
+        }
       }
       if (allSegs.length === 0) {
         setExportNotice('AI không phát hiện lời thoại tiếng Trung rõ ràng trong file này.');
@@ -273,9 +306,15 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
       if (!activeVideoUrl) {
         setRemoteVideoUrl(URL.createObjectURL(file));
       }
-      setExportNotice(
-        `Hoàn tất! Đã tách và dịch ${transRes.cues.length} câu Vietsub thật cho "${job.episodeTitle}".`
-      );
+      if (partialWarning) {
+        setAiError(
+          `Đã lưu được ${transRes.cues.length} câu Vietsub đầu tiên. Phần còn lại tạm dừng do giới hạn miễn phí của Groq: ${partialWarning}`
+        );
+      } else {
+        setExportNotice(
+          `Hoàn tất! Đã tách và dịch ${transRes.cues.length} câu Vietsub thật cho "${job.episodeTitle}".`
+        );
+      }
     } catch (err) {
       setAiError(
         err instanceof Error ? err.message : 'Lỗi khi tách âm thanh và dịch bằng AI.'
@@ -394,6 +433,12 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
           </h1>
           <p className="text-sm text-slate-400 mt-0.5">
             {project?.title} · {job.episodeTitle}
+            {job.totalParts && job.totalParts > 1 && (
+              <span className="ml-2 inline-flex items-center px-2 py-0.5 rounded bg-blue-600/20 border border-blue-500/40 text-xs font-mono text-blue-300">
+                Phần {job.partIndex}/{job.totalParts} ({formatDuration(clipStart)} –{' '}
+                {formatDuration(job.clipEndSec ?? clipStart + job.durationSec)})
+              </span>
+            )}
           </p>
         </div>
 
@@ -526,9 +571,21 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
                 <video
                   ref={videoRef}
                   src={activeVideoUrl}
+                  onLoadedMetadata={() => {
+                    if (videoRef.current && clipStart > 0) {
+                      videoRef.current.currentTime = clipStart;
+                    }
+                  }}
                   onTimeUpdate={() => {
                     if (videoRef.current) {
-                      setCurrentTime(Number(videoRef.current.currentTime.toFixed(1)));
+                      const raw = videoRef.current.currentTime;
+                      if (job.clipEndSec && raw >= job.clipEndSec) {
+                        videoRef.current.pause();
+                        setIsPlaying(false);
+                        setCurrentTime(Number((job.clipEndSec - clipStart).toFixed(1)));
+                        return;
+                      }
+                      setCurrentTime(Number(Math.max(0, raw - clipStart).toFixed(1)));
                     }
                   }}
                   onEnded={() => setIsPlaying(false)}
@@ -587,7 +644,12 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
               <input
                 type="range"
                 min={0}
-                max={activeVideoUrl && videoRef.current?.duration ? videoRef.current.duration : maxCueEnd}
+                max={
+                  clipDuration ??
+                  (activeVideoUrl && videoRef.current?.duration
+                    ? videoRef.current.duration
+                    : maxCueEnd)
+                }
                 step={0.1}
                 value={currentTime}
                 onChange={(e) => seekTo(Number(e.target.value))}
@@ -792,24 +854,32 @@ export const SubtitleEditorView: React.FC<SubtitleEditorViewProps> = ({
                     </div>
 
                     <div className="space-y-2">
-                      <input
-                        type="text"
-                        value={cue.chineseText}
-                        onChange={(e) =>
-                          handleCueChange(cue.id, { chineseText: e.target.value })
-                        }
-                        placeholder="Lời thoại tiếng Trung..."
-                        className="w-full px-3 py-1.5 text-xs bg-[#070913]/80 border border-slate-800 rounded-lg text-slate-400 focus:outline-none focus:border-blue-500"
-                      />
-                      <textarea
-                        rows={2}
-                        value={cue.vietnameseText}
-                        onChange={(e) =>
-                          handleCueChange(cue.id, { vietnameseText: e.target.value })
-                        }
-                        placeholder="Bản dịch tiếng Việt..."
-                        className="w-full px-3 py-2 text-sm bg-[#070913] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-blue-500"
-                      />
+                      <div>
+                        <div className="text-[11px] text-slate-500 mb-1">Tiếng Trung gốc</div>
+                        <input
+                          type="text"
+                          value={cue.chineseText}
+                          onChange={(e) =>
+                            handleCueChange(cue.id, { chineseText: e.target.value })
+                          }
+                          placeholder="Lời thoại tiếng Trung..."
+                          className="w-full px-3 py-1.5 text-xs bg-[#070913]/80 border border-slate-800 rounded-lg text-slate-300 focus:outline-none focus:border-blue-500"
+                        />
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-blue-400/90 mb-1">
+                          Lời thoại tiếng Việt (Sửa trực tiếp — tự động lưu)
+                        </div>
+                        <textarea
+                          rows={2}
+                          value={cue.vietnameseText}
+                          onChange={(e) =>
+                            handleCueChange(cue.id, { vietnameseText: e.target.value })
+                          }
+                          placeholder="Bản dịch tiếng Việt..."
+                          className="w-full px-3 py-2 text-sm bg-[#070913] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-blue-500"
+                        />
+                      </div>
                     </div>
                   </div>
                 );
