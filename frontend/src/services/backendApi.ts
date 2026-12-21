@@ -350,3 +350,30 @@ export async function requestRenderJob(jobId: string): Promise<{
   return data as { ok: boolean; dispatched: boolean; message: string };
 }
 
+export async function synthesizeExpressiveVoicePreview(payload: {
+  text: string;
+  voiceId: string;
+  style: string;
+  provider: 'gemini_lite' | 'gemini_drama';
+  speaker: 'male' | 'female' | 'narrator';
+}): Promise<{ audioBase64: string; mimeType: string; model?: string }> {
+  const token = await getAccessToken();
+  const res = await fetch(`${API_BASE_URL}/api/ai/tts`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(
+      data.error || `Máy chủ chưa bật API giọng đọc biểu cảm (HTTP ${res.status}).`
+    ) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+  return data as { audioBase64: string; mimeType: string; model?: string };
+}
+

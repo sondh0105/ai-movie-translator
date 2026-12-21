@@ -108,38 +108,129 @@ export interface VoiceOption {
   accent: string;
 }
 
+export interface VoiceEmotionPreset {
+  id: string;
+  label: string;
+  promptStyle: string;
+}
+
+export const VOICE_EMOTION_PRESETS: VoiceEmotionPreset[] = [
+  {
+    id: 'auto',
+    label: 'Tự nhiên theo cảnh phim',
+    promptStyle: 'Natural, expressive Vietnamese movie dubbing actor, clear emotion and natural pauses',
+  },
+  {
+    id: 'warm',
+    label: 'Ấm áp, tình cảm (Ngôn tình)',
+    promptStyle: 'Warm, gentle, tender romantic drama voice acting in Vietnamese with soft breathy pauses',
+  },
+  {
+    id: 'dramatic',
+    label: 'Kịch tính, cao trào',
+    promptStyle: 'Dramatic, intense cinema voice actor delivering emotional emphasis and suspense in Vietnamese',
+  },
+  {
+    id: 'sad',
+    label: 'Buồn bã, nghẹn ngào',
+    promptStyle: 'Soft, sorrowful, heartbroken movie dubbing tone in Vietnamese with slower emotional pacing',
+  },
+  {
+    id: 'angry',
+    label: 'Tức giận, quyết liệt',
+    promptStyle: 'Firm, stern, angry confrontation voice acting in Vietnamese, powerful projection',
+  },
+  {
+    id: 'whisper',
+    label: 'Thì thầm, bí ẩn',
+    promptStyle: 'Low, hushed, mysterious whispered movie voiceover in Vietnamese',
+  },
+  {
+    id: 'excited',
+    label: 'Vui tươi, hào hứng',
+    promptStyle: 'Bright, cheerful, energetic Vietnamese dubbing performance',
+  },
+  {
+    id: 'historical',
+    label: 'Cổ trang trang nghiêm',
+    promptStyle: 'Noble, dignified historical period drama voice acting in Vietnamese with resonant cadence',
+  },
+];
+
 export const VIETNAMESE_VOICES: VoiceOption[] = [
   {
+    id: 'gemini-Charon',
+    name: 'Charon — Trầm sâu điện ảnh (Nam chính / Cổ trang)',
+    role: 'male',
+    provider: 'Gemini TTS',
+    accent: 'Biểu cảm cao',
+  },
+  {
+    id: 'gemini-Fenrir',
+    name: 'Fenrir — Mạnh mẽ kịch tính (Tổng tài / Hành động)',
+    role: 'male',
+    provider: 'Gemini TTS',
+    accent: 'Biểu cảm cao',
+  },
+  {
+    id: 'gemini-Puck',
+    name: 'Puck — Trẻ trung linh hoạt (Hiện đại / Hài hước)',
+    role: 'male',
+    provider: 'Gemini TTS',
+    accent: 'Biểu cảm cao',
+  },
+  {
     id: 'vi-VN-NamMinhNeural',
-    name: 'Nam Minh (Trầm ấm — Tổng tài / Nam chính)',
+    name: 'Nam Minh — Chuẩn rõ (Edge-TTS miễn phí)',
     role: 'male',
     provider: 'Edge-TTS',
     accent: 'Miền Bắc',
   },
   {
     id: 'vi-VN-QuocBao-Edge',
-    name: 'Quốc Bảo (Trẻ trung — Sinh viên / Thiếu niên)',
+    name: 'Quốc Bảo — Trẻ trung (Edge-TTS miễn phí)',
     role: 'male',
     provider: 'Edge-TTS',
     accent: 'Miền Nam',
   },
   {
+    id: 'gemini-Kore',
+    name: 'Kore — Truyền cảm sâu lắng (Nữ chính / Ngôn tình)',
+    role: 'female',
+    provider: 'Gemini TTS',
+    accent: 'Biểu cảm cao',
+  },
+  {
+    id: 'gemini-Zephyr',
+    name: 'Zephyr — Trong trẻo tự nhiên (Thanh xuân / Cổ trang)',
+    role: 'female',
+    provider: 'Gemini TTS',
+    accent: 'Biểu cảm cao',
+  },
+  {
     id: 'vi-VN-HoaiMyNeural',
-    name: 'Hoài My (Truyền cảm — Nữ chính ngôn tình)',
+    name: 'Hoài My — Dịu dàng (Edge-TTS miễn phí)',
     role: 'female',
     provider: 'Edge-TTS',
     accent: 'Miền Bắc',
   },
   {
     id: 'vi-VN-ThanhThao-Edge',
-    name: 'Thanh Thảo (Nhẹ nhàng — Cổ trang / Thanh thuần)',
+    name: 'Thanh Thảo — Nhẹ nhàng (Edge-TTS miễn phí)',
     role: 'female',
     provider: 'Edge-TTS',
     accent: 'Miền Nam',
   },
   {
+    id: 'gemini-Charon-Narrator',
+    name: 'Charon — Thuyết minh điện ảnh trầm ấm',
+    role: 'narrator',
+    provider: 'Gemini TTS',
+    accent: 'Biểu cảm cao',
+  },
+  {
     id: 'vi-VN-MinhTri-Narrator',
-    name: 'Minh Trí (Rõ ràng — Người dẫn chuyện / Review)',
+    name: 'Minh Trí — Rõ ràng (Edge-TTS miễn phí)',
     role: 'narrator',
     provider: 'Edge-TTS',
     accent: 'Chuẩn phim',
@@ -147,14 +238,16 @@ export const VIETNAMESE_VOICES: VoiceOption[] = [
 ];
 
 export const DEFAULT_VOICEOVER_CONFIG: VoiceoverMixConfig = {
-  maleVoiceId: 'vi-VN-NamMinhNeural',
-  femaleVoiceId: 'vi-VN-HoaiMyNeural',
-  narratorVoiceId: 'vi-VN-MinhTri-Narrator',
-  speechRate: 1.05,
+  maleVoiceId: 'gemini-Charon',
+  femaleVoiceId: 'gemini-Kore',
+  narratorVoiceId: 'gemini-Charon-Narrator',
+  speechRate: 1.0,
   voiceVolume: 92,
   originalDialogueVolume: 18,
   keepBackgroundMusic: true,
   autoTimeAlign: true,
+  ttsProvider: 'gemini_lite',
+  voiceActingStyle: 'auto',
 };
 
 export const INITIAL_DEMO_USERS: DemoUser[] = [

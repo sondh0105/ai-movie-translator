@@ -63,6 +63,8 @@ export interface SubtitleStyleConfig {
   bold: boolean;
 }
 
+export type TtsProvider = 'edge' | 'gemini_lite' | 'gemini_drama';
+
 export interface VoiceoverMixConfig {
   maleVoiceId: string;
   femaleVoiceId: string;
@@ -72,11 +74,14 @@ export interface VoiceoverMixConfig {
   originalDialogueVolume: number;
   keepBackgroundMusic: boolean;
   autoTimeAlign: boolean;
+  ttsProvider?: TtsProvider;
+  voiceActingStyle?: string;
   clipStartSec?: number;
   clipEndSec?: number;
   partIndex?: number;
   totalParts?: number;
   voiceScriptOverrides?: Record<string, string>;
+  voiceEmotionOverrides?: Record<string, string>;
 }
 
 export interface GlossaryTerm {

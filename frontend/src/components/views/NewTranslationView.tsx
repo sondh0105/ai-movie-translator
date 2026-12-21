@@ -26,6 +26,7 @@ import {
   DEFAULT_VOICEOVER_CONFIG,
   SUBTITLE_PRESETS,
   VIETNAMESE_VOICES,
+  VOICE_EMOTION_PRESETS,
   downloadTextFile,
   formatBytes,
   formatDuration,
@@ -46,6 +47,7 @@ import {
   markUploadComplete,
   requestPresignedUpload,
   requestRenderJob,
+  synthesizeExpressiveVoicePreview,
   transcribeAudioChunk,
   transcribeJobFromStorage,
   translateJobSubtitles,
@@ -59,6 +61,8 @@ import {
 import {
   dbCreateJobWithCues,
   dbCreateProjectDetailed,
+  dbUpdateJobCues,
+  dbUpdateJobFields,
 } from '../../services/supabaseDb';
 import {
   EpisodeJob,
@@ -69,6 +73,7 @@ import {
   SpeakerRole,
   SubtitleCue,
   SubtitleStyleConfig,
+  TtsProvider,
   VoiceoverMixConfig,
 } from '../../types/translator';
 
@@ -137,6 +142,7 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
   onJobStatusChanged,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const attachJobFileInputRef = useRef<HTMLInputElement | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const speechQueueAbortRef = useRef(false);
 
@@ -169,7 +175,7 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
   );
   const [newProjectTitle, setNewProjectTitle] = useState('');
   const [episodeTitle, setEpisodeTitle] = useState('');
-  const [outputMode, setOutputMode] = useState<OutputMode>('both');
+  const [outputMode, setOutputMode] = useState<OutputMode>('voiceover');
   const [exportAspect, setExportAspect] = useState<ExportAspect>('original');
   const [verticalFillMode, setVerticalFillMode] = useState<'crop' | 'blur'>(
     'blur'
@@ -187,9 +193,10 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
   >([]);
   const [translatingPartId, setTranslatingPartId] = useState<string | null>(null);
 
-  // Studio editing state (separated Subtitle & Voiceover)
+  // Studio editing state (Voiceover-first; subtitles tucked away for later)
   const [activeStudioJobId, setActiveStudioJobId] = useState<string>('');
-  const [studioTab, setStudioTab] = useState<StudioTab>('subtitle');
+  const [studioTab, setStudioTab] = useState<StudioTab>('preview');
+  const [showSubtitlesOnPreview, setShowSubtitlesOnPreview] = useState(false);
   const [findText, setFindText] = useState('');
   const [replaceText, setReplaceText] = useState('');
   const [replaceScope, setReplaceScope] = useState<'subtitle' | 'voice' | 'both'>(
@@ -209,6 +216,15 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
   const [availableVoices, setAvailableVoices] = useState<SpeechSynthesisVoice[]>(
     []
   );
+  const [selectedBrowserVoiceUri, setSelectedBrowserVoiceUri] = useState('');
+  const [autoSpeakOnPreview, setAutoSpeakOnPreview] = useState(true);
+  const [ttsHintMsg, setTtsHintMsg] = useState<string | null>(null);
+  const [autoPlayBlocked, setAutoPlayBlocked] = useState(false);
+  const lastSpokenPreviewCueRef = useRef<string | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const ttsAudioCacheRef = useRef<Record<string, string>>({});
+  const ttsInFlightRef = useRef<Set<string>>(new Set());
+  const pendingAutoPlayRef = useRef(false);
 
   // Keep project selection synced
   useEffect(() => {
@@ -430,6 +446,77 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
     );
   };
 
+  const translateSegmentsInBatches = async (
+    targetJobId: string,
+    projectId: string,
+    segments: Array<{ startSec: number; endSec: number; chineseText: string }>,
+    glossary: Array<{ chinese: string; vietnamese: string; category: 'Nhân vật' | 'Danh xưng' | 'Thuật ngữ' | 'Địa danh' }>
+  ): Promise<SubtitleCue[]> => {
+    const cleanSegments = segments.map((s) => ({
+      ...s,
+      chineseText: s.chineseText.replace(/"/g, "'").trim(),
+    }));
+    const BATCH_SIZE = 18;
+    const merged: SubtitleCue[] = [];
+
+    const translateSlice = async (
+      slice: Array<{ startSec: number; endSec: number; chineseText: string }>
+    ): Promise<SubtitleCue[]> => {
+      try {
+        const res = await translateJobSubtitles({
+          jobId: targetJobId,
+          projectId,
+          cues: slice,
+          glossary,
+        });
+        return res.cues;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (slice.length > 1 && /json|position|expected|syntax/i.test(msg)) {
+          const mid = Math.ceil(slice.length / 2);
+          const left = await translateSlice(slice.slice(0, mid));
+          const right = await translateSlice(slice.slice(mid));
+          return [...left, ...right];
+        }
+        throw err;
+      }
+    };
+
+    for (let i = 0; i < cleanSegments.length; i += BATCH_SIZE) {
+      const slice = cleanSegments.slice(i, i + BATCH_SIZE);
+      setStatusNote(
+        `Gemini AI đang dịch câu ${i + 1}–${Math.min(
+          i + slice.length,
+          cleanSegments.length
+        )} / ${cleanSegments.length}...`
+      );
+      const batchCues = await translateSlice(slice);
+      merged.push(...batchCues);
+    }
+
+    const finalCues: SubtitleCue[] = merged.map((cue, idx) => ({
+      ...cue,
+      id: cue.id || `cue-${targetJobId}-${idx + 1}`,
+      index: idx + 1,
+    }));
+
+    if (
+      isSupabaseConfigured &&
+      ownerId &&
+      !targetJobId.startsWith('job-') &&
+      finalCues.length > 0
+    ) {
+      await dbUpdateJobCues(targetJobId, ownerId, finalCues);
+      await dbUpdateJobFields(targetJobId, {
+        status: 'Completed',
+        progress_percent: 100,
+        error_message: null,
+      });
+    }
+
+    return finalCues;
+  };
+
   const runAiForJob = async (
     targetJobId: string,
     projectId: string,
@@ -473,16 +560,12 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
       throw new Error('AI không nghe thấy lời thoại tiếng Trung trong đoạn này.');
     }
 
-    setStatusNote(
-      `Gemini AI đang dịch ${allSegments.length} câu thoại sang tiếng Việt...`
-    );
-    const translated = await translateJobSubtitles({
-      jobId: targetJobId,
+    return translateSegmentsInBatches(
+      targetJobId,
       projectId,
-      cues: allSegments,
-      glossary,
-    });
-    return translated.cues;
+      allSegments,
+      glossary
+    );
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -735,11 +818,13 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
                 : undefined
             );
             onApplyAiCues?.(firstJobId, aiCues);
-            setStudioTab('subtitle');
+            setAutoSpeakOnPreview(true);
+            pendingAutoPlayRef.current = true;
+            setStudioTab('preview');
             setStatusNote(
               totalParts > 1
-                ? `Đã tự tách thành ${totalParts} phần (3 phút/phần) và dịch xong Phần 01 (${aiCues.length} câu). Bạn có thể sửa Phụ đề hoặc Giọng đọc ngay bên dưới!`
-                : `Đã dịch xong ${aiCues.length} câu thoại! Chỉnh sửa Phụ đề hoặc Giọng đọc tách riêng ngay bên dưới.`
+                ? `Đã tự tách thành ${totalParts} phần (3 phút/phần), dịch xong Phần 01 (${aiCues.length} câu) và mở phát trực tiếp trên phim!`
+                : `Đã dịch xong ${aiCues.length} câu thoại và đang phát kèm phụ đề + giọng đọc ngay trên video!`
             );
           } catch (aiErr) {
             setErrorMsg(
@@ -922,18 +1007,16 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
         setStatusNote('AI đang tách âm thanh trực tiếp từ Backblaze B2...');
         const trans = await transcribeJobFromStorage(partJob.id);
         const proj = projects.find((p) => p.id === partJob.projectId);
-        const translated = await translateJobSubtitles({
-          jobId: partJob.id,
-          projectId: partJob.projectId,
-          cues: trans.segments,
-          glossary:
-            proj?.glossary.map((g) => ({
-              chinese: g.chinese,
-              vietnamese: g.vietnamese,
-              category: g.category,
-            })) ?? [],
-        });
-        cues = translated.cues;
+        cues = await translateSegmentsInBatches(
+          partJob.id,
+          partJob.projectId,
+          trans.segments,
+          proj?.glossary.map((g) => ({
+            chinese: g.chinese,
+            vietnamese: g.vietnamese,
+            category: g.category,
+          })) ?? []
+        );
       } else {
         throw new Error(
           'Chưa có file video nguồn để tách âm thanh. Nếu đây là link phim Trung Quốc, hãy bấm "Xuất MP4 + Thuyết minh" ở tab Xem trước để Cloud Worker xử lý.'
@@ -941,13 +1024,54 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
       }
       onApplyAiCues?.(partJob.id, cues);
       setActiveStudioJobId(partJob.id);
-      setStudioTab('subtitle');
+      setAutoSpeakOnPreview(true);
+      pendingAutoPlayRef.current = true;
+      setStudioTab('preview');
       setStatusNote(
-        `Đã dịch xong ${partJob.episodeTitle} (${cues.length} câu thoại).`
+        `Đã dịch xong ${partJob.episodeTitle} (${cues.length} câu thoại) và đang mở phát trực tiếp trên phim.`
       );
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Lỗi khi dịch phần này.'
+      );
+    } finally {
+      setTranslatingPartId(null);
+    }
+  };
+
+  const handleAttachFileAndTranslate = async (picked: File) => {
+    if (!activeJob) return;
+    setErrorMsg(null);
+    setStatusNote(null);
+    if (!/\.(mp4|mov|mkv)$/i.test(picked.name)) {
+      setErrorMsg('Vui lòng chọn file video định dạng MP4, MOV hoặc MKV.');
+      return;
+    }
+    if (!isBackendConfigured) {
+      setErrorMsg('Cần cấu hình Backend API để chạy AI nhận diện và dịch.');
+      return;
+    }
+    handleFileChosen(picked);
+    setTranslatingPartId(activeJob.id);
+    try {
+      const cues = await runAiForJob(
+        activeJob.id,
+        activeJob.projectId,
+        picked,
+        activeJob.clipEndSec && activeJob.clipEndSec > (activeJob.clipStartSec ?? 0)
+          ? { startSec: activeJob.clipStartSec ?? 0, endSec: activeJob.clipEndSec }
+          : undefined
+      );
+      onApplyAiCues?.(activeJob.id, cues);
+      setAutoSpeakOnPreview(true);
+      pendingAutoPlayRef.current = true;
+      setStudioTab('preview');
+      setStatusNote(
+        `Đã tách & dịch xong ${cues.length} câu thoại cho "${activeJob.episodeTitle}" và đang mở phát kèm giọng đọc.`
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Lỗi khi tách và dịch file video.'
       );
     } finally {
       setTranslatingPartId(null);
@@ -1087,6 +1211,11 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
   // --- Speech audition helpers ---
   const stopSpeech = () => {
     speechQueueAbortRef.current = true;
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current.currentTime = 0;
+      previewAudioRef.current = null;
+    }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
@@ -1094,9 +1223,19 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
     setPlayingAllSpeech(false);
   };
 
-  const speakCue = (cue: SubtitleCue, onEnd?: () => void) => {
+  const vietnameseBrowserVoices = useMemo(
+    () =>
+      availableVoices.filter(
+        (v) =>
+          /^vi([-_]|$)/i.test(v.lang) || /vietnam|tiếng việt/i.test(v.name)
+      ),
+    [availableVoices]
+  );
+
+  const speakCueBrowser = (cue: SubtitleCue, onEnd?: () => void) => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
       setErrorMsg('Trình duyệt không hỗ trợ nghe thử giọng đọc.');
+      onEnd?.();
       return;
     }
     const text = (cue.voiceText ?? cue.vietnameseText).trim();
@@ -1105,10 +1244,18 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
       return;
     }
     const utter = new SpeechSynthesisUtterance(text);
-    const viVoice =
-      availableVoices.find((v) => v.lang.toLowerCase().startsWith('vi')) ?? null;
-    if (viVoice) utter.voice = viVoice;
-    utter.lang = 'vi-VN';
+    const chosenVoice =
+      (selectedBrowserVoiceUri
+        ? availableVoices.find((v) => v.voiceURI === selectedBrowserVoiceUri)
+        : null) ??
+      vietnameseBrowserVoices[0] ??
+      null;
+    if (chosenVoice) {
+      utter.voice = chosenVoice;
+      utter.lang = chosenVoice.lang;
+    } else {
+      utter.lang = 'vi-VN';
+    }
     const rate = activeJob?.voiceoverConfig.speechRate ?? 1.0;
     utter.rate = Math.min(1.6, Math.max(0.7, rate));
     utter.pitch =
@@ -1124,6 +1271,187 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
     };
     window.speechSynthesis.speak(utter);
   };
+
+  const speakCue = (cue: SubtitleCue, onEnd?: () => void) => {
+    const text = (cue.voiceText ?? cue.vietnameseText).trim();
+    if (!text || !activeJob) {
+      onEnd?.();
+      return;
+    }
+    const provider = activeJob.voiceoverConfig.ttsProvider ?? 'gemini_lite';
+    if (provider !== 'edge' && isBackendConfigured) {
+      const voiceId =
+        cue.speaker === 'female'
+          ? activeJob.voiceoverConfig.femaleVoiceId
+          : cue.speaker === 'narrator'
+          ? activeJob.voiceoverConfig.narratorVoiceId
+          : activeJob.voiceoverConfig.maleVoiceId;
+      const overrides = activeJob.voiceoverConfig.voiceEmotionOverrides ?? {};
+      const emotionId =
+        overrides[cue.id] ??
+        overrides[String(cue.index)] ??
+        activeJob.voiceoverConfig.voiceActingStyle ??
+        'auto';
+      const emotionPreset =
+        VOICE_EMOTION_PRESETS.find((e) => e.id === emotionId) ??
+        VOICE_EMOTION_PRESETS[0];
+      const cacheKey = `${provider}|${voiceId}|${emotionId}|${text}`;
+      const playDataUrl = (dataUrl: string) => {
+        if (speechQueueAbortRef.current) {
+          onEnd?.();
+          return;
+        }
+        const audio = new Audio(dataUrl);
+        audio.playbackRate = Math.min(
+          1.4,
+          Math.max(0.75, activeJob.voiceoverConfig.speechRate ?? 1.0)
+        );
+        previewAudioRef.current = audio;
+        setSpeakingCueId(cue.id);
+        audio.onended = () => {
+          previewAudioRef.current = null;
+          setSpeakingCueId(null);
+          onEnd?.();
+        };
+        audio.onerror = () => {
+          previewAudioRef.current = null;
+          setSpeakingCueId(null);
+          speakCueBrowser(cue, onEnd);
+        };
+        void audio.play().catch(() => {
+          previewAudioRef.current = null;
+          setSpeakingCueId(null);
+          speakCueBrowser(cue, onEnd);
+        });
+      };
+
+      const cached = ttsAudioCacheRef.current[cacheKey];
+      if (cached) {
+        setTtsHintMsg(null);
+        playDataUrl(cached);
+        return;
+      }
+
+      setSpeakingCueId(cue.id);
+      void synthesizeExpressiveVoicePreview({
+        text,
+        voiceId,
+        style: emotionPreset.promptStyle,
+        provider,
+        speaker: cue.speaker,
+      })
+        .then((res) => {
+          const dataUrl = `data:${res.mimeType || 'audio/wav'};base64,${res.audioBase64}`;
+          ttsAudioCacheRef.current[cacheKey] = dataUrl;
+          setTtsHintMsg(null);
+          playDataUrl(dataUrl);
+        })
+        .catch((err) => {
+          setTtsHintMsg(
+            err instanceof Error
+              ? `${err.message} — đang phát tạm bằng giọng trình duyệt.`
+              : 'Chưa bật API giọng đọc truyền cảm trên máy chủ — đang phát tạm bằng giọng trình duyệt.'
+          );
+          speakCueBrowser(cue, onEnd);
+        });
+      return;
+    }
+
+    speakCueBrowser(cue, onEnd);
+  };
+
+  const prefetchCueTts = (cue: SubtitleCue) => {
+    if (!activeJob || !isBackendConfigured) return;
+    const provider = activeJob.voiceoverConfig.ttsProvider ?? 'gemini_lite';
+    if (provider === 'edge') return;
+    const text = (cue.voiceText ?? cue.vietnameseText).trim();
+    if (!text) return;
+    const voiceId =
+      cue.speaker === 'female'
+        ? activeJob.voiceoverConfig.femaleVoiceId
+        : cue.speaker === 'narrator'
+        ? activeJob.voiceoverConfig.narratorVoiceId
+        : activeJob.voiceoverConfig.maleVoiceId;
+    const overrides = activeJob.voiceoverConfig.voiceEmotionOverrides ?? {};
+    const emotionId =
+      overrides[cue.id] ??
+      overrides[String(cue.index)] ??
+      activeJob.voiceoverConfig.voiceActingStyle ??
+      'auto';
+    const emotionPreset =
+      VOICE_EMOTION_PRESETS.find((e) => e.id === emotionId) ??
+      VOICE_EMOTION_PRESETS[0];
+    const cacheKey = `${provider}|${voiceId}|${emotionId}|${text}`;
+    if (ttsAudioCacheRef.current[cacheKey] || ttsInFlightRef.current.has(cacheKey)) {
+      return;
+    }
+    ttsInFlightRef.current.add(cacheKey);
+    void synthesizeExpressiveVoicePreview({
+      text,
+      voiceId,
+      style: emotionPreset.promptStyle,
+      provider,
+      speaker: cue.speaker,
+    })
+      .then((res) => {
+        ttsAudioCacheRef.current[cacheKey] = `data:${res.mimeType || 'audio/wav'};base64,${res.audioBase64}`;
+      })
+      .catch(() => {
+        // Silent prefetch failure; live playback handles fallback
+      })
+      .finally(() => {
+        ttsInFlightRef.current.delete(cacheKey);
+      });
+  };
+
+  const startWatchWithDubbing = () => {
+    if (!activeJob) return;
+    setAutoSpeakOnPreview(true);
+    setAutoPlayBlocked(false);
+    lastSpokenPreviewCueRef.current = null;
+    stopSpeech();
+    setStudioTab('preview');
+    pendingAutoPlayRef.current = true;
+    const videoEl = previewVideoRef.current;
+    if (videoEl) {
+      videoEl.volume = Math.max(
+        0.05,
+        Math.min(1, (activeJob.voiceoverConfig.originalDialogueVolume ?? 18) / 100)
+      );
+      if (activeJob.clipStartSec && videoEl.currentTime < activeJob.clipStartSec) {
+        videoEl.currentTime = activeJob.clipStartSec;
+      }
+      pendingAutoPlayRef.current = false;
+      activeJob.cues.slice(0, 2).forEach(prefetchCueTts);
+      void videoEl.play().catch(() => {
+        setAutoPlayBlocked(true);
+      });
+    }
+  };
+
+  // Trigger autoplay once preview <video> finishes mounting after AI translation
+  useEffect(() => {
+    if (studioTab !== 'preview' || !pendingAutoPlayRef.current || !activeJob) {
+      return;
+    }
+    const videoEl = previewVideoRef.current;
+    if (!videoEl || !effectiveVideoUrl) return;
+    pendingAutoPlayRef.current = false;
+    setAutoPlayBlocked(false);
+    lastSpokenPreviewCueRef.current = null;
+    videoEl.volume = Math.max(
+      0.05,
+      Math.min(1, (activeJob.voiceoverConfig.originalDialogueVolume ?? 18) / 100)
+    );
+    if (activeJob.clipStartSec && videoEl.currentTime < activeJob.clipStartSec) {
+      videoEl.currentTime = activeJob.clipStartSec;
+    }
+    activeJob.cues.slice(0, 2).forEach(prefetchCueTts);
+    void videoEl.play().catch(() => {
+      setAutoPlayBlocked(true);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [studioTab, effectiveVideoUrl, activeJob?.id, activeJob?.cues.length]);
 
   const handlePreviewSingleCue = (cue: SubtitleCue) => {
     stopSpeech();
@@ -1244,9 +1572,9 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
           Dịch phim
         </h1>
         <p className="text-sm text-slate-400 max-w-2xl">
-          Tải video từ máy (tự chia nhỏ mỗi phần tối đa 3 phút) hoặc dán link từ các
-          trang chiếu phim Trung Quốc, sau đó chỉnh sửa riêng biệt chữ phụ đề và lời
-          đọc thuyết minh trước khi xuất bản.
+          Đưa video phim lên (tự cắt mỗi phần tối đa 3 phút nếu dài hơn) — hệ thống tự
+          nghe tiếng Trung, dịch sang tiếng Việt và <strong>đọc thuyết minh trực tiếp
+          trên phim</strong>. Phần chỉnh sửa phụ đề chữ được giữ gọn để dùng sau khi cần.
         </p>
       </div>
 
@@ -1544,9 +1872,9 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
               onChange={(e) => setOutputMode(e.target.value as OutputMode)}
               className="w-full px-3 py-2.5 rounded-lg bg-slate-950/70 border border-slate-700/80 text-sm text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
             >
-              <option value="both">Phụ đề Vietsub + Giọng thuyết minh</option>
+              <option value="voiceover">Chỉ nghe & đọc thuyết minh (Phụ đề để sau)</option>
+              <option value="both">Giọng thuyết minh + Phụ đề Vietsub</option>
               <option value="vietsub">Chỉ phụ đề Vietsub</option>
-              <option value="voiceover">Chỉ giọng thuyết minh</option>
             </select>
           </div>
 
@@ -1649,16 +1977,16 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
             )}
             <span>
               {submitting
-                ? 'Đang xử lý...'
+                ? 'Đang nghe & dịch phim...'
                 : sourceTab === 'upload'
                 ? splitPartCount > 1
-                  ? `Tách ${splitPartCount} phần & dịch Phần 01`
-                  : 'Tải lên & Dịch AI ngay'
-                : 'Thêm link & Tạo tác vụ dịch'}
+                  ? `Tách ${splitPartCount} phần, nghe & đọc dịch Phần 01`
+                  : 'Tải lên, nghe & đọc dịch tiếng Việt'
+                : 'Thêm link & Tạo tác vụ đọc dịch'}
             </span>
           </button>
           <span className="text-xs text-slate-500">
-            Sau khi tạo, khu vực tách riêng Phụ đề & Giọng đọc nằm ngay bên dưới.
+            Dịch xong sẽ tự phát giọng đọc tiếng Việt trực tiếp trên phim ngay bên dưới.
           </span>
         </div>
       </form>
@@ -1767,19 +2095,19 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
               </div>
             )}
 
-            {/* Separated Studio Tabs: Subtitle vs Voice vs Preview */}
+            {/* Voiceover-first Studio Tabs */}
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => setStudioTab('subtitle')}
+                onClick={() => setStudioTab('preview')}
                 className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
-                  studioTab === 'subtitle'
-                    ? 'bg-blue-600 text-white'
+                  studioTab === 'preview'
+                    ? 'bg-emerald-600 text-white'
                     : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border border-slate-800'
                 }`}
               >
-                <Subtitles className="h-4 w-4" />
-                <span>Phụ đề (Chữ hiển thị)</span>
+                <Film className="h-4 w-4" />
+                <span>Nghe & Xem phim dịch</span>
               </button>
               <button
                 type="button"
@@ -1791,20 +2119,30 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
                 }`}
               >
                 <Mic className="h-4 w-4" />
-                <span>Giọng đọc (Thuyết minh)</span>
+                <span>Lời đọc & Giọng AI ({activeJob.cues.length})</span>
               </button>
               <button
                 type="button"
-                onClick={() => setStudioTab('preview')}
+                onClick={() => setStudioTab('subtitle')}
                 className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
-                  studioTab === 'preview'
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border border-slate-800'
+                  studioTab === 'subtitle'
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-slate-900 text-slate-400 hover:bg-slate-800 border border-slate-800'
                 }`}
               >
-                <Film className="h-4 w-4" />
-                <span>Xem trước & Xuất MP4</span>
+                <Subtitles className="h-4 w-4" />
+                <span>Phụ đề (để sau)</span>
               </button>
+              {activeJob.cues.length > 0 && effectiveVideoUrl && (
+                <button
+                  type="button"
+                  onClick={startWatchWithDubbing}
+                  className="ml-auto inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-gradient-to-r from-violet-600 to-emerald-600 hover:from-violet-500 hover:to-emerald-500 text-sm font-medium text-white shadow-sm"
+                >
+                  <Play className="h-4 w-4" />
+                  <span>Phát đọc dịch trên phim</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -1861,24 +2199,75 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
               )}
 
               {activeJob.cues.length === 0 ? (
-                <div className="py-12 text-center space-y-3 border border-dashed border-slate-800 rounded-xl">
+                <div className="py-12 px-4 text-center space-y-3 border border-dashed border-slate-800 rounded-xl">
+                  <input
+                    ref={attachJobFileInputRef}
+                    type="file"
+                    accept=".mp4,.mov,.mkv,video/mp4,video/quicktime,video/x-matroska"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleAttachFileAndTranslate(f);
+                      e.target.value = '';
+                    }}
+                  />
                   <p className="text-sm text-slate-300">
                     Tập phim này chưa có dòng phụ đề nào.
                   </p>
+                  {activeJob.sourceUrl && !activeJob.inputStorageKey && (
+                    <p className="text-xs text-slate-400 max-w-xl mx-auto">
+                      Đây là tập tạo từ link phim. Bạn có thể gửi{' '}
+                      <strong>Cloud Worker</strong> tự tải video công khai (không cần
+                      đăng nhập) bằng yt-dlp, hoặc chọn file MP4 từ máy để AI dịch ngay.
+                    </p>
+                  )}
                   <div className="flex flex-wrap items-center justify-center gap-2">
                     <button
                       type="button"
                       disabled={translatingPartId === activeJob.id}
-                      onClick={() => void handleTranslatePart(activeJob)}
+                      onClick={() => attachJobFileInputRef.current?.click()}
                       className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white"
                     >
                       {translatingPartId === activeJob.id ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
-                        <Sparkles className="h-3.5 w-3.5" />
+                        <UploadCloud className="h-3.5 w-3.5" />
                       )}
-                      <span>Chạy AI tách & dịch câu thoại</span>
+                      <span>Chọn file MP4 để AI dịch ngay</span>
                     </button>
+                    {activeJob.inputStorageKey && (
+                      <button
+                        type="button"
+                        disabled={translatingPartId === activeJob.id}
+                        onClick={() => void handleTranslatePart(activeJob)}
+                        className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-xs font-medium text-white"
+                      >
+                        {translatingPartId === activeJob.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                        <span>Dịch AI từ file đã lưu trên B2</span>
+                      </button>
+                    )}
+                    {activeJob.sourceUrl && !activeJob.inputStorageKey && (
+                      <button
+                        type="button"
+                        disabled={rendering}
+                        onClick={() => {
+                          setStudioTab('preview');
+                          void handleRenderMp4();
+                        }}
+                        className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-xs font-medium text-white"
+                      >
+                        {rendering ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Link2 className="h-3.5 w-3.5" />
+                        )}
+                        <span>Gửi Worker tải link công khai</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={handleAddCue}
@@ -1944,14 +2333,42 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
                             {formatSecShort(cue.endSec)})
                           </span>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteCue(cue.id)}
-                          aria-label="Xóa câu"
-                          className="p-1.5 text-slate-500 hover:text-rose-400 rounded-md hover:bg-slate-800"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              speakingCueId === cue.id
+                                ? stopSpeech()
+                                : handlePreviewSingleCue(cue)
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 text-[11px] text-violet-200"
+                          >
+                            {speakingCueId === cue.id ? (
+                              <Square className="h-3 w-3" />
+                            ) : (
+                              <Volume2 className="h-3 w-3" />
+                            )}
+                            <span>
+                              {speakingCueId === cue.id ? 'Dừng' : 'Nghe đọc'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setStudioTab('voice')}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-200"
+                          >
+                            <Mic className="h-3 w-3" />
+                            <span>Sửa lời đọc</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteCue(cue.id)}
+                            aria-label="Xóa câu"
+                            className="p-1.5 text-slate-500 hover:text-rose-400 rounded-md hover:bg-slate-800"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </div>
 
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -1999,8 +2416,56 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
               {/* Voice mix controls */}
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 bg-slate-950/60 border border-slate-800 rounded-xl p-4">
                 <div className="space-y-1">
+                  <label className="block text-xs text-violet-300 font-medium">
+                    Chất lượng giọng đọc AI
+                  </label>
+                  <select
+                    value={activeJob.voiceoverConfig.ttsProvider ?? 'gemini_lite'}
+                    onChange={(e) =>
+                      onUpdateVoiceConfig?.(activeJob.id, {
+                        ...activeJob.voiceoverConfig,
+                        ttsProvider: e.target.value as TtsProvider,
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-violet-500/40 text-xs text-slate-100"
+                  >
+                    <option value="gemini_lite">
+                      Gemini 3.8 Truyền cảm (Khuyên dùng — tự nhiên như phim)
+                    </option>
+                    <option value="gemini_drama">
+                      Gemini 3.8 Diễn xuất cao (Kịch tính, có lấy hơi/cảm xúc)
+                    </option>
+                    <option value="edge">
+                      Edge-TTS Miễn phí (Chuẩn rõ, ít biểu cảm hơn)
+                    </option>
+                  </select>
+                </div>
+
+                <div className="space-y-1 md:col-span-1 lg:col-span-2">
+                  <label className="block text-xs text-violet-300 font-medium">
+                    Cảm xúc / Diễn xuất chung của phim
+                  </label>
+                  <select
+                    value={activeJob.voiceoverConfig.voiceActingStyle ?? 'auto'}
+                    onChange={(e) =>
+                      onUpdateVoiceConfig?.(activeJob.id, {
+                        ...activeJob.voiceoverConfig,
+                        voiceActingStyle: e.target.value,
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-violet-500/40 text-xs text-slate-100"
+                  >
+                    {VOICE_EMOTION_PRESETS.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1">
                   <label className="block text-xs text-slate-300">
-                    Giọng Nam (Edge-TTS)
+                    Giọng Nam
                   </label>
                   <select
                     value={activeJob.voiceoverConfig.maleVoiceId}
@@ -2024,7 +2489,7 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
 
                 <div className="space-y-1">
                   <label className="block text-xs text-slate-300">
-                    Giọng Nữ (Edge-TTS)
+                    Giọng Nữ
                   </label>
                   <select
                     value={activeJob.voiceoverConfig.femaleVoiceId}
@@ -2197,12 +2662,51 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
                 </div>
               </div>
 
-              <p className="text-xs text-slate-400">
-                Lời thuyết minh ở đây được <strong>tách riêng</strong> khỏi chữ phụ
-                đề. Bạn có thể rút gọn hoặc sửa cách xưng hô cho dễ đọc mà không làm
-                thay đổi phụ đề hiển thị trên video. (Nút nghe thử dùng giọng trình
-                duyệt; khi xuất MP4 máy chủ sẽ dùng Edge-TTS.)
-              </p>
+              <div className="rounded-xl bg-violet-500/10 border border-violet-500/30 p-3.5 space-y-2.5 text-xs">
+                <p className="text-violet-100">
+                  <strong>Lời đọc phim (thuyết minh)</strong> ở đây được tách riêng
+                  khỏi chữ phụ đề. Khi bấm <strong>Nghe</strong> hoặc{' '}
+                  <strong>Nghe thử toàn bộ</strong> sẽ đọc trực tiếp bằng trình duyệt;
+                  khi bấm <strong>Xuất MP4 + Thuyết minh</strong> máy chủ sẽ ghép giọng
+                  đọc tiếng Việt tự nhiên <strong>Edge-TTS</strong> vào video.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-slate-300">Giọng nghe thử trên máy này:</span>
+                  <select
+                    value={selectedBrowserVoiceUri}
+                    onChange={(e) => setSelectedBrowserVoiceUri(e.target.value)}
+                    className="max-w-xs px-2.5 py-1 rounded-md bg-slate-900 border border-slate-700 text-xs text-slate-100"
+                  >
+                    <option value="">
+                      Tự động chọn tiếng Việt (
+                      {vietnameseBrowserVoices.length} giọng có sẵn)
+                    </option>
+                    {vietnameseBrowserVoices.map((v) => (
+                      <option key={v.voiceURI} value={v.voiceURI}>
+                        {v.name} ({v.lang})
+                      </option>
+                    ))}
+                    {availableVoices
+                      .filter((v) => !vietnameseBrowserVoices.includes(v))
+                      .slice(0, 20)
+                      .map((v) => (
+                        <option key={v.voiceURI} value={v.voiceURI}>
+                          {v.name} ({v.lang})
+                        </option>
+                      ))}
+                  </select>
+                  {vietnameseBrowserVoices.length === 0 && (
+                    <span className="text-amber-300">
+                      Trình duyệt này chưa có gói giọng tiếng Việt dự phòng — mở bằng
+                      Edge để có sẵn giọng Việt, hoặc bật API Gemini TTS trên máy chủ
+                      để nghe trực tiếp giọng diễn viên điện ảnh.
+                    </span>
+                  )}
+                </div>
+                {ttsHintMsg && (
+                  <p className="text-amber-300 pt-1">{ttsHintMsg}</p>
+                )}
+              </div>
 
               {/* Separate voice script list */}
               {activeJob.cues.length === 0 ? (
@@ -2258,8 +2762,45 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
                                 })
                               }
                               placeholder="Tên nhân vật"
-                              className="w-32 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-xs text-slate-100 placeholder:text-slate-500"
+                              className="w-28 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-xs text-slate-100 placeholder:text-slate-500"
                             />
+                            <select
+                              value={
+                                activeJob.voiceoverConfig.voiceEmotionOverrides?.[
+                                  cue.id
+                                ] ??
+                                activeJob.voiceoverConfig.voiceEmotionOverrides?.[
+                                  String(cue.index)
+                                ] ??
+                                ''
+                              }
+                              onChange={(e) => {
+                                const nextVal = e.target.value;
+                                const nextMap = {
+                                  ...(activeJob.voiceoverConfig
+                                    .voiceEmotionOverrides ?? {}),
+                                };
+                                if (!nextVal) {
+                                  delete nextMap[cue.id];
+                                  delete nextMap[String(cue.index)];
+                                } else {
+                                  nextMap[cue.id] = nextVal;
+                                  nextMap[String(cue.index)] = nextVal;
+                                }
+                                onUpdateVoiceConfig?.(activeJob.id, {
+                                  ...activeJob.voiceoverConfig,
+                                  voiceEmotionOverrides: nextMap,
+                                });
+                              }}
+                              className="px-2 py-1 rounded bg-slate-900 border border-violet-500/40 text-xs text-violet-200"
+                            >
+                              <option value="">Cảm xúc chung</option>
+                              {VOICE_EMOTION_PRESETS.map((preset) => (
+                                <option key={preset.id} value={preset.id}>
+                                  {preset.label}
+                                </option>
+                              ))}
+                            </select>
                             <span
                               className={`text-[11px] ${
                                 isDiverged ? 'text-violet-300' : 'text-slate-500'
@@ -2336,7 +2877,42 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
               {/* Video preview */}
               <div className="lg:col-span-3 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
-                  <span>Xem trước video & phụ đề</span>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span>Xem phim & nghe dịch</span>
+                    <label className="inline-flex items-center gap-1.5 text-violet-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoSpeakOnPreview}
+                        onChange={(e) => {
+                          setAutoSpeakOnPreview(e.target.checked);
+                          if (!e.target.checked) stopSpeech();
+                          if (previewVideoRef.current) {
+                            previewVideoRef.current.volume = e.target.checked
+                              ? Math.max(
+                                  0.05,
+                                  Math.min(
+                                    1,
+                                    (activeJob.voiceoverConfig
+                                      .originalDialogueVolume ?? 18) / 100
+                                  )
+                                )
+                              : 1;
+                          }
+                        }}
+                      />
+                      <span>Đọc thuyết minh tiếng Việt</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 text-slate-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={showSubtitlesOnPreview}
+                        onChange={(e) =>
+                          setShowSubtitlesOnPreview(e.target.checked)
+                        }
+                      />
+                      <span>Hiện phụ đề tạm</span>
+                    </label>
+                  </div>
                   <div className="flex items-center gap-1.5">
                     {(['original', '9:16', '16:9'] as ExportAspect[]).map(
                       (asp) => (
@@ -2371,9 +2947,51 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
                       ref={previewVideoRef}
                       src={effectiveVideoUrl}
                       controls
-                      onTimeUpdate={(e) =>
-                        setCurrentTimeSec(e.currentTarget.currentTime)
-                      }
+                      onPlay={(e) => {
+                        setAutoPlayBlocked(false);
+                        if (autoSpeakOnPreview) {
+                          e.currentTarget.volume = Math.max(
+                            0.05,
+                            Math.min(
+                              1,
+                              (activeJob.voiceoverConfig
+                                .originalDialogueVolume ?? 18) / 100
+                            )
+                          );
+                        } else {
+                          e.currentTarget.volume = 1;
+                        }
+                      }}
+                      onPause={() => stopSpeech()}
+                      onEnded={() => {
+                        lastSpokenPreviewCueRef.current = null;
+                        stopSpeech();
+                      }}
+                      onSeeking={() => {
+                        lastSpokenPreviewCueRef.current = null;
+                        stopSpeech();
+                      }}
+                      onTimeUpdate={(e) => {
+                        const t = e.currentTarget.currentTime;
+                        setCurrentTimeSec(t);
+                        if (!autoSpeakOnPreview || e.currentTarget.paused) return;
+                        const matchedIdx = activeJob.cues.findIndex(
+                          (c) => t >= c.startSec && t <= c.endSec
+                        );
+                        if (matchedIdx !== -1) {
+                          const matched = activeJob.cues[matchedIdx];
+                          if (lastSpokenPreviewCueRef.current !== matched.id) {
+                            lastSpokenPreviewCueRef.current = matched.id;
+                            stopSpeech();
+                            speechQueueAbortRef.current = false;
+                            speakCue(matched);
+                            // Prefetch next 2 cues for seamless expressive dubbing
+                            activeJob.cues
+                              .slice(matchedIdx + 1, matchedIdx + 3)
+                              .forEach(prefetchCueTts);
+                          }
+                        }
+                      }}
                       className={`w-full h-full ${
                         activeJob.verticalFillMode === 'crop'
                           ? 'object-cover'
@@ -2388,7 +3006,20 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
                     />
                   )}
 
-                  {activeCue && (
+                  {autoPlayBlocked && effectiveVideoUrl && (
+                    <button
+                      type="button"
+                      onClick={startWatchWithDubbing}
+                      className="absolute inset-0 flex items-center justify-center bg-black/50 backdrop-blur-[1px] z-10"
+                    >
+                      <span className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-sm font-semibold shadow-lg">
+                        <Play className="h-5 w-5" />
+                        <span>Bấm để phát phim kèm thuyết minh</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {showSubtitlesOnPreview && activeCue && (
                     <div
                       className={`pointer-events-none absolute inset-x-4 flex justify-center ${
                         activeJob.subtitleStyle.verticalPosition === 'top'
@@ -2418,6 +3049,38 @@ export const NewTranslationView: React.FC<NewTranslationViewProps> = ({
                     </div>
                   )}
                 </div>
+
+                {activeCue && (
+                  <div className="rounded-xl bg-slate-950/70 border border-violet-500/30 px-4 py-3 flex items-start justify-between gap-3">
+                    <div className="space-y-1 min-w-0">
+                      <span className="block text-[11px] text-violet-300 font-medium">
+                        Lời đọc thuyết minh câu hiện tại ({SPEAKER_LABELS[activeCue.speaker]}
+                        {activeCue.characterName ? ` · ${activeCue.characterName}` : ''}):
+                      </span>
+                      <p className="text-sm text-slate-100">
+                        {activeCue.voiceText ?? activeCue.vietnameseText}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        speakingCueId === activeCue.id
+                          ? stopSpeech()
+                          : handlePreviewSingleCue(activeCue)
+                      }
+                      className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 text-xs text-violet-200"
+                    >
+                      {speakingCueId === activeCue.id ? (
+                        <Square className="h-3.5 w-3.5" />
+                      ) : (
+                        <Volume2 className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {speakingCueId === activeCue.id ? 'Dừng' : 'Nghe'}
+                      </span>
+                    </button>
+                  </div>
+                )}
 
                 {loadingPreview && (
                   <p className="text-xs text-slate-400">
