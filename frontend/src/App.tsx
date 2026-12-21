@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Menu, UserCircle2 } from 'lucide-react';
 import { AuthModal } from './components/AuthModal';
 import { Sidebar } from './components/Sidebar';
@@ -46,7 +46,7 @@ const STORAGE_KEY = 'ai_movie_translator_demo_v1';
 
 const PAGE_TITLES: Record<NavPage, string> = {
   dashboard: 'Dashboard',
-  'translate-new': 'Dịch video mới',
+  'translate-new': 'Dịch phim',
   projects: 'Danh sách dự án',
   'project-detail': 'Chi tiết dự án',
   'subtitle-editor': 'Trình chỉnh sửa phụ đề',
@@ -70,11 +70,13 @@ const GUEST_USER: DemoUser = {
 };
 
 export default function App() {
-  const [activePage, setActivePage] = useState<NavPage>('dashboard');
+  const [activePage, setActivePage] = useState<NavPage>('translate-new');
   const [mobileOpen, setMobileOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [supabaseUserId, setSupabaseUserId] = useState<string | null>(null);
   const [syncingDb, setSyncingDb] = useState(false);
+  const cueSaveTimersRef = useRef<Record<string, number>>({});
+  const dirtyCueJobsRef = useRef<Set<string>>(new Set());
 
   const [users, setUsers] = useState<DemoUser[]>(() => {
     if (isSupabaseConfigured) return [GUEST_USER];
@@ -148,9 +150,17 @@ export default function App() {
         setJobs((prevJobs) =>
           data.jobs.map((nextJob) => {
             const existing = prevJobs.find((j) => j.id === nextJob.id);
-            return existing?.localVideoUrl
-              ? { ...nextJob, localVideoUrl: existing.localVideoUrl }
-              : nextJob;
+            const mergedCues =
+              existing && dirtyCueJobsRef.current.has(nextJob.id)
+                ? existing.cues
+                : nextJob.cues;
+            return {
+              ...nextJob,
+              cues: mergedCues,
+              ...(existing?.localVideoUrl
+                ? { localVideoUrl: existing.localVideoUrl }
+                : {}),
+            };
           })
         );
         if (data.projects.length > 0) {
@@ -336,15 +346,17 @@ export default function App() {
     }
 
     setJobs((prev) => [jobWithRealProj, ...prev]);
-    window.setTimeout(() => {
-      setJobs((prev) =>
-        prev.map((j) =>
-          j.id === jobWithRealProj.id
-            ? { ...j, status: 'Completed', progressPercent: 100 }
-            : j
-        )
-      );
-    }, 4000);
+    if (jobWithRealProj.cues.length > 0 && jobWithRealProj.status !== 'Completed') {
+      window.setTimeout(() => {
+        setJobs((prev) =>
+          prev.map((j) =>
+            j.id === jobWithRealProj.id && j.cues.length > 0
+              ? { ...j, status: 'Completed', progressPercent: 100 }
+              : j
+          )
+        );
+      }, 4000);
+    }
   };
 
   const handleCreateProject = async (
@@ -422,9 +434,20 @@ export default function App() {
   };
 
   const handleUpdateCues = (jobId: string, cues: SubtitleCue[]) => {
+    const targetOwnerId =
+      jobs.find((j) => j.id === jobId)?.ownerId || supabaseUserId;
     setJobs((prev) => prev.map((j) => (j.id === jobId ? { ...j, cues } : j)));
-    if (isSupabaseConfigured && supabaseUserId) {
-      void dbUpdateJobCues(jobId, supabaseUserId, cues);
+    if (isSupabaseConfigured && targetOwnerId && !jobId.startsWith('job-')) {
+      dirtyCueJobsRef.current.add(jobId);
+      const prevTimer = cueSaveTimersRef.current[jobId];
+      if (prevTimer) {
+        window.clearTimeout(prevTimer);
+      }
+      cueSaveTimersRef.current[jobId] = window.setTimeout(() => {
+        void dbUpdateJobCues(jobId, targetOwnerId, cues).finally(() => {
+          dirtyCueJobsRef.current.delete(jobId);
+        });
+      }, 650);
     }
   };
 
@@ -456,7 +479,7 @@ export default function App() {
     setJobs((prev) =>
       prev.map((j) => (j.id === jobId ? { ...j, subtitleStyle } : j))
     );
-    if (isSupabaseConfigured) {
+    if (isSupabaseConfigured && !jobId.startsWith('job-')) {
       void dbUpdateJobFields(jobId, { subtitle_style: subtitleStyle });
     }
   };
@@ -471,7 +494,7 @@ export default function App() {
         j.id === jobId ? { ...j, exportAspect, verticalFillMode } : j
       )
     );
-    if (isSupabaseConfigured) {
+    if (isSupabaseConfigured && !jobId.startsWith('job-')) {
       void dbUpdateJobFields(jobId, {
         export_aspect: exportAspect,
         vertical_fill_mode: verticalFillMode,
@@ -486,7 +509,7 @@ export default function App() {
     setJobs((prev) =>
       prev.map((j) => (j.id === jobId ? { ...j, voiceoverConfig } : j))
     );
-    if (isSupabaseConfigured) {
+    if (isSupabaseConfigured && !jobId.startsWith('job-')) {
       void dbUpdateJobFields(jobId, { voiceover_config: voiceoverConfig });
     }
   };
@@ -505,7 +528,7 @@ export default function App() {
           : j
       )
     );
-    if (isSupabaseConfigured) {
+    if (isSupabaseConfigured && !jobId.startsWith('job-')) {
       void dbUpdateJobFields(jobId, {
         status: 'Pending',
         progress_percent: 0,
@@ -586,7 +609,7 @@ export default function App() {
         activePage={activePage}
         onNavigate={(page) => {
           if (page === 'admin' && currentUser.role !== 'admin') {
-            setActivePage('dashboard');
+            setActivePage('translate-new');
             return;
           }
           setActivePage(page);
@@ -670,6 +693,10 @@ export default function App() {
               }
               onUpdateCues={handleUpdateCues}
               onApplyAiCues={handleApplyAiCues}
+              onUpdateVoiceConfig={handleUpdateVoiceConfig}
+              onUpdateStyle={handleUpdateStyle}
+              onUpdateExportSettings={handleUpdateExportSettings}
+              onJobStatusChanged={handleJobStatusChanged}
               onOpenSubtitleEditor={handleOpenSubtitleEditor}
             />
           )}
@@ -764,7 +791,7 @@ export default function App() {
         onLoginUser={(user) => {
           setCurrentUserId(user.id);
           if (user.role !== 'admin' && activePage === 'admin') {
-            setActivePage('dashboard');
+            setActivePage('translate-new');
           }
         }}
         onRegisterUser={handleRegisterUser}

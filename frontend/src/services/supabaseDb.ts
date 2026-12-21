@@ -177,18 +177,24 @@ export async function fetchUserWorkspace(userId: string): Promise<{
       j.source_aspect === '9:16'
         ? SUBTITLE_PRESETS[2].style
         : SUBTITLE_PRESETS[0].style;
+    const voiceOverrides = j.voiceover_config?.voiceScriptOverrides ?? {};
     const cues: SubtitleCue[] = (j.subtitle_cues ?? [])
       .sort((a, b) => a.cue_index - b.cue_index)
-      .map((c) => ({
-        id: c.id,
-        index: c.cue_index,
-        startSec: Number(c.start_sec),
-        endSec: Number(c.end_sec),
-        chineseText: c.chinese_text,
-        vietnameseText: c.vietnamese_text,
-        speaker: c.speaker,
-        characterName: c.character_name,
-      }));
+      .map((c) => {
+        const override =
+          voiceOverrides[c.id] ?? voiceOverrides[String(c.cue_index)];
+        return {
+          id: c.id,
+          index: c.cue_index,
+          startSec: Number(c.start_sec),
+          endSec: Number(c.end_sec),
+          chineseText: c.chinese_text,
+          vietnameseText: c.vietnamese_text,
+          ...(override !== undefined ? { voiceText: override } : {}),
+          speaker: c.speaker,
+          characterName: c.character_name,
+        };
+      });
 
     return {
       id: j.id,

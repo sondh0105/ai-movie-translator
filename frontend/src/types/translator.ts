@@ -47,6 +47,7 @@ export interface SubtitleCue {
   endSec: number;
   chineseText: string;
   vietnameseText: string;
+  voiceText?: string;
   speaker: SpeakerRole;
   characterName: string;
 }
@@ -75,6 +76,7 @@ export interface VoiceoverMixConfig {
   clipEndSec?: number;
   partIndex?: number;
   totalParts?: number;
+  voiceScriptOverrides?: Record<string, string>;
 }
 
 export interface GlossaryTerm {

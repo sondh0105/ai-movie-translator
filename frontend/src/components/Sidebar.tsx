@@ -1,15 +1,8 @@
 import React from 'react';
 import {
   Clapperboard,
-  FolderKanban,
-  History,
-  LayoutDashboard,
   LogOut,
-  Mic,
   PlusCircle,
-  ShieldCheck,
-  Subtitles,
-  UserCog,
   X,
 } from 'lucide-react';
 import { DemoUser, NavPage } from '../types/translator';
@@ -32,14 +25,7 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'translate-new', label: 'Dịch video mới', icon: PlusCircle },
-  { id: 'projects', label: 'Danh sách dự án', icon: FolderKanban },
-  { id: 'subtitle-editor', label: 'Trình chỉnh sửa phụ đề', icon: Subtitles },
-  { id: 'voiceover', label: 'Quản lý thuyết minh', icon: Mic },
-  { id: 'history', label: 'Lịch sử xử lý', icon: History },
-  { id: 'account', label: 'Quản lý tài khoản', icon: UserCog },
-  { id: 'admin', label: 'Trang quản trị Admin', icon: ShieldCheck, adminOnly: true },
+  { id: 'translate-new', label: 'Dịch phim', icon: PlusCircle },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -65,7 +51,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="flex items-center justify-between px-5 py-5 border-b border-slate-800/70">
         <button
           type="button"
-          onClick={() => handleSelect('dashboard')}
+          onClick={() => handleSelect('translate-new')}
           className="flex items-center gap-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded-lg"
         >
           <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-blue-600 to-violet-600 text-white">

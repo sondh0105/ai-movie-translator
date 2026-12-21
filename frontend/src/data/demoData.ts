@@ -478,21 +478,29 @@ export function formatDuration(totalSec: number): string {
 }
 
 export function formatTimecodeSRT(sec: number): string {
-  const clamped = Math.max(0, sec);
-  const h = Math.floor(clamped / 3600);
-  const m = Math.floor((clamped % 3600) / 60);
-  const s = Math.floor(clamped % 60);
-  const ms = Math.round((clamped - Math.floor(clamped)) * 1000);
+  const totalMs = Math.round(Math.max(0, sec) * 1000);
+  const h = Math.floor(totalMs / 3_600_000);
+  const m = Math.floor((totalMs % 3_600_000) / 60_000);
+  const s = Math.floor((totalMs % 60_000) / 1000);
+  const ms = totalMs % 1000;
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
 }
 
 export function formatTimecodeASS(sec: number): string {
-  const clamped = Math.max(0, sec);
-  const h = Math.floor(clamped / 3600);
-  const m = Math.floor((clamped % 3600) / 60);
-  const s = Math.floor(clamped % 60);
-  const cs = Math.round((clamped - Math.floor(clamped)) * 100);
+  const totalCs = Math.round(Math.max(0, sec) * 100);
+  const h = Math.floor(totalCs / 360_000);
+  const m = Math.floor((totalCs % 360_000) / 6_000);
+  const s = Math.floor((totalCs % 6_000) / 100);
+  const cs = totalCs % 100;
   return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+function escapeAssText(text: string): string {
+  return text
+    .replace(/\\/g, '\\\\')
+    .replace(/\{/g, '\\{')
+    .replace(/\}/g, '\\}')
+    .replace(/\r?\n/g, '\\N');
 }
 
 function hexToAssBGR(hex: string): string {
@@ -514,17 +522,32 @@ export function generateSRT(cues: SubtitleCue[]): string {
     .join('\n\n');
 }
 
-export function generateASS(cues: SubtitleCue[], style: SubtitleStyleConfig, title: string): string {
-  const alignment = style.verticalPosition === 'top' ? 8 : style.verticalPosition === 'lower-middle' ? 2 : 2;
-  const marginV = style.verticalPosition === 'lower-middle' ? 140 : 40;
+export function generateASS(
+  cues: SubtitleCue[],
+  style: SubtitleStyleConfig,
+  title: string,
+  aspect: '9:16' | '16:9' = '9:16'
+): string {
+  const isLandscape = aspect === '16:9';
+  const playResX = isLandscape ? 1920 : 1080;
+  const playResY = isLandscape ? 1080 : 1920;
+  const alignment = style.verticalPosition === 'top' ? 8 : 2;
+  const marginV =
+    style.verticalPosition === 'lower-middle'
+      ? isLandscape
+        ? 110
+        : 220
+      : isLandscape
+      ? 48
+      : 72;
   const primary = hexToAssBGR(style.primaryColor);
   const outline = hexToAssBGR(style.outlineColor);
 
   const header = `[Script Info]
-Title: ${title}
+Title: ${title.replace(/\r?\n/g, ' ')}
 ScriptType: v4.00+
-PlayResX: 1080
-PlayResY: 1920
+PlayResX: ${playResX}
+PlayResY: ${playResY}
 WrapStyle: 0
 
 [V4+ Styles]
@@ -538,10 +561,30 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     .sort((a, b) => a.startSec - b.startSec)
     .map(
       (cue) =>
-        `Dialogue: 0,${formatTimecodeASS(cue.startSec)},${formatTimecodeASS(cue.endSec)},Default,${cue.characterName},0,0,0,,${cue.vietnameseText.replace(/\n/g, '\\N')}`
+        `Dialogue: 0,${formatTimecodeASS(cue.startSec)},${formatTimecodeASS(cue.endSec)},Default,${(cue.characterName || '').replace(/,/g, ' ')},0,0,0,,${escapeAssText(cue.vietnameseText)}`
     );
 
   return `${header}\n${lines.join('\n')}\n`;
+}
+
+export function generateVoiceScriptTXT(cues: SubtitleCue[], title: string): string {
+  const roleLabel: Record<SubtitleCue['speaker'], string> = {
+    male: 'Giọng Nam',
+    female: 'Giọng Nữ',
+    narrator: 'Dẫn chuyện',
+  };
+  const header = `KỊCH BẢN THUYẾT MINH (VOICEOVER)\nTập phim: ${title}\nSố câu: ${cues.length}\n${'─'.repeat(48)}`;
+  const body = [...cues]
+    .sort((a, b) => a.startSec - b.startSec)
+    .map((cue, idx) => {
+      const spoken = (cue.voiceText ?? cue.vietnameseText).trim();
+      const speakerInfo = cue.characterName
+        ? `${roleLabel[cue.speaker]} · ${cue.characterName}`
+        : roleLabel[cue.speaker];
+      return `[${String(idx + 1).padStart(2, '0')}] ${formatTimecodeSRT(cue.startSec)} --> ${formatTimecodeSRT(cue.endSec)} (${speakerInfo})\n${spoken}`;
+    })
+    .join('\n\n');
+  return `${header}\n\n${body}\n`;
 }
 
 export function downloadTextFile(filename: string, content: string): void {
